@@ -8,12 +8,100 @@ frontmatter without rewriting the rest of the file.
 
 It does not depend on the Obsidian app, plugins, or
 `.obsidian/`: it works on the Markdown files themselves (ATX
-headings, `[[links]]`, frontmatter, tags).
+headings, `[[links]]`, frontmatter, tags). The install scripts
+are Bash and build a single binary with Go; there are no runtime
+dependencies beyond the binary itself.
+
+## What it does
+
+- **Token-efficient reads** — `outline`, `search`, `get`, and
+  `meta` return a heading map, one-line hits, or a single
+  section instead of whole files.
+- **Safe writes** — `new`, `section`, `meta`, and `link add`
+  support `--dry-run` (unified diff, no changes), then write
+  only the target range atomically, preserving the rest of the
+  file byte-for-byte.
+- **Links and backlinks** — `links` resolves `[[...]]` targets
+  and reports `resolved`, `broken`, or `ambiguous` instead of
+  guessing.
+- **Agent skill** — `install.sh` also installs
+  `skills/doc/SKILL.md` so AI agents use `doc` efficiently
+  (see [Agent skill](#agent-skill) and [AGENTS](#agents)).
+
+## Contents
+
+- [Quick start](#quick-start)
+- [Requirements](#requirements)
+- [Installation](#installation)
+- [AGENTS](#agents)
+- [Uninstallation](#uninstallation)
+- [Root resolution](#root-resolution)
+- [Commands](#commands)
+- [Reading](#reading)
+- [Writing](#writing)
+- [Agent skill](#agent-skill)
+- [Exit codes](#exit-codes)
+- [Limitations](#limitations)
+- [Development](#development)
+
+## Quick start
+
+```sh
+git clone git@github.com:CarlosChiva/documents-cli.git
+cd documents-cli
+./install.sh
+export PATH="$HOME/.local/bin:$PATH"
+doc --version          # doc 0.1.0
+```
+
+Then, in any project that has (or should have) a `docs/` tree:
+
+```sh
+doc init                          # creates docs/ (idempotent)
+printf '# Guide\n\n## Install\n\nBody.\n' | doc new guide --title Guide --body-file -
+doc outline guide
+doc get guide --heading Guide/Install
+```
+
+## Requirements
+
+- **Go 1.26 or newer** — declared in `go.mod`; `install.sh`
+  checks for `go` and exits non-zero (code `1`) if it is
+  missing.
+- **git** — only to clone the repository; not needed to build
+  or install from a downloaded archive.
+- **Bash** — `install.sh` and `uninstall.sh` are Bash scripts
+  (Linux, macOS, or WSL).
+- A writable `$HOME` (or set `DOC_INSTALL_DIR` /
+  `DOC_SKILL_DIR` to a writable directory).
 
 ## Installation
 
-Requires Go (checked by `install.sh`; installation exits
-non-zero if `go` is missing):
+### Download the repository
+
+Clone over SSH (the configured `origin`):
+
+```sh
+git clone git@github.com:CarlosChiva/documents-cli.git
+cd documents-cli
+```
+
+Or over HTTPS (requires GitHub credentials):
+
+```sh
+git clone https://github.com/CarlosChiva/documents-cli.git
+cd documents-cli
+```
+
+Access requires GitHub authentication. If an unauthenticated
+request returns `404`, sign in or configure credentials first —
+that does not mean the repository is missing.
+
+Alternatively, download the ZIP from GitHub while signed in
+(**Code → Download ZIP**), extract it, and `cd` into the
+extracted directory. git is not needed from an archive.
+
+### Install
 
 ```sh
 ./install.sh
@@ -23,6 +111,22 @@ This builds the binary and installs it to
 `${DOC_INSTALL_DIR:-$HOME/.local/bin}/doc`, and installs the
 agent skill (see below) to `$HOME/.agents/skills/doc/`.
 
+Make sure the install directory is on your `PATH` (for example,
+in `~/.bashrc` or `~/.zshrc`):
+
+```sh
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+Verify the installation:
+
+```sh
+doc --version          # doc 0.1.0
+doc help
+```
+
+### Install options
+
 To install the skill for Claude instead, pass `--claude`
 (exactly one location per install):
 
@@ -30,17 +134,145 @@ To install the skill for Claude instead, pass `--claude`
 ./install.sh --claude
 ```
 
-The skill destination can also be overridden with
-`--skill-dir <dir>` (or the `DOC_SKILL_DIR` environment
-variable); `<dir>` is the directory that will hold `SKILL.md`.
-Reinstalling overwrites the skill. To install the binary
-elsewhere, set `DOC_INSTALL_DIR`:
+| Option / variable | Meaning |
+|---|---|
+| `--claude` | Install the skill to `$HOME/.claude/skills/doc/` instead of the default agents location. |
+| `--skill-dir <dir>` (or `--skill-dir=<dir>`) | Install the skill into `<dir>` (the directory that will hold `SKILL.md`); overrides the default and `DOC_SKILL_DIR`. |
+| `DOC_SKILL_DIR` | Same override as `--skill-dir`, via environment variable. |
+| `DOC_INSTALL_DIR` | Install the binary to `$DOC_INSTALL_DIR/doc` instead of `$HOME/.local/bin/doc`. |
+| `-h`, `--help` | Show `install.sh` help. |
 
 ```sh
 DOC_INSTALL_DIR=$HOME/bin ./install.sh
+./install.sh --skill-dir "$HOME/.config/my-agent/skills/doc"
 ```
 
-`doc --version` prints `doc 0.1.0`.
+Reinstalling overwrites the skill. `install.sh --help` shows
+the exact usage.
+
+### Build manually
+
+If you only want the binary (no skill), build it directly:
+
+```sh
+go build -o "$HOME/.local/bin/doc" ./cmd/doc
+```
+
+Run this from the repository root; it produces the same `doc`
+binary that `install.sh` installs.
+
+## AGENTS
+
+Instructions for AI agents installing this repository. This
+section is self-contained: follow the steps in order and do
+not skip verification. Do not use `sudo` unless the user
+explicitly authorizes it.
+
+### 1. Check prerequisites
+
+```sh
+command -v git
+command -v go
+go version        # must be go1.26 or newer (see go.mod)
+```
+
+If `git` or `go` is missing, stop and report which one is
+missing. Do not claim the installation succeeded.
+
+### 2. Download the repository
+
+Use SSH first; fall back to HTTPS only with credentials. Never
+embed a token in a command, script, or log.
+
+```sh
+git clone git@github.com:CarlosChiva/documents-cli.git ~/documents-cli
+```
+
+```sh
+# Fallback (authenticated HTTPS):
+git clone https://github.com/CarlosChiva/documents-cli.git ~/documents-cli
+```
+
+If `~/documents-cli` already exists, update it instead of
+cloning again:
+
+```sh
+git -C ~/documents-cli pull
+```
+
+A `404` from an unauthenticated request means authentication
+is missing, not that the repository does not exist.
+
+### 3. Install
+
+Run from the checkout root. `install.sh` resolves its own
+directory, builds `./cmd/doc`, and installs exactly one skill
+location:
+
+```sh
+cd ~/documents-cli
+./install.sh
+```
+
+Variants:
+
+```sh
+./install.sh --claude                              # Claude skill location
+./install.sh --skill-dir "$HOME/.agents/skills/doc" # custom skill dir
+DOC_INSTALL_DIR="$HOME/bin" ./install.sh           # custom binary dir
+DOC_SKILL_DIR="$HOME/.agents/skills/doc" ./install.sh
+```
+
+Re-running `install.sh` overwrites the skill. Do not edit
+`install.sh` to work around a failure — report it instead.
+
+### 4. Verify
+
+```sh
+export PATH="$HOME/.local/bin:$PATH"   # or $DOC_INSTALL_DIR
+doc --version                          # must print: doc 0.1.0
+doc help
+```
+
+If `doc` is not found, check `DOC_INSTALL_DIR` / `PATH`
+before reinstalling.
+
+### 5. Smoke test
+
+In a throwaway directory, confirm reads and writes work, then
+clean up:
+
+```sh
+rm -rf /tmp/doc-smoke && mkdir -p /tmp/doc-smoke && cd /tmp/doc-smoke
+doc init
+printf '# Guide\n\n## Install\n\nBody.\n' | doc new guide --title Guide --body-file -
+doc outline guide
+doc get guide --heading Guide/Install
+cd / && rm -rf /tmp/doc-smoke
+```
+
+Expected: `doc init` reports `initialized .../docs`,
+`doc outline` lists `Guide` and `Install`, and `doc get`
+prints the `Install` section.
+
+### 6. Use the skill
+
+After installing, read the installed skill file
+(`$HOME/.agents/skills/doc/SKILL.md`, or the `--claude` /
+`--skill-dir` location) and follow it: minimum-token reads
+(`outline` → `search --scope headings` → `get --heading`),
+`--dry-run` first for every write, and `doc help <command>`
+for exact flags. Do not invent flags.
+
+### 7. Uninstall (when done)
+
+```sh
+cd ~/documents-cli
+./uninstall.sh
+```
+
+If any step fails, stop and report the exact command and exit
+code; do not continue as if the installation had succeeded.
 
 ## Uninstallation
 
@@ -222,3 +454,22 @@ overwrites the skill.
 - Frontmatter parsing supports scalars (string/bool/number)
   and lists of scalars; nested mappings are not parsed.
 - `search --scope all` reports at most one hit per line.
+
+## Development
+
+Layout:
+
+- `cmd/doc/main.go` — entry point.
+- `internal/cli/` — command dispatch and subcommands.
+- `internal/markdown/` — headings, sections, frontmatter,
+  links, and tags.
+- `internal/root/` — docs-root resolution.
+- `internal/write/` — atomic writes and unified diffs.
+- `skills/doc/SKILL.md` — the installed agent skill.
+- `install.sh`, `uninstall.sh` — install and remove the
+  binary and the skill.
+
+```sh
+go build -o /tmp/doc ./cmd/doc
+go test ./...
+```

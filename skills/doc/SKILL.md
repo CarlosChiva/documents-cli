@@ -1,6 +1,6 @@
 ---
 name: doc
-description: Read and write Obsidian-style Markdown documentation in a repository's docs/ directory with the doc CLI. Use doc to find headings, read only the needed section, search, list links/backlinks, create notes, and insert or update sections and frontmatter without dumping whole files.
+description: Read and write documentation in a repository's docs/ directory with the doc CLI. Use doc to find headings, read only the needed section, search, list links/backlinks, create notes, and insert or update sections and frontmatter without dumping whole files.
 ---
 
 # doc — documentation CLI
