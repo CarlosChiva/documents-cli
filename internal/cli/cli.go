@@ -14,8 +14,11 @@ import (
 	"documents-cli/internal/root"
 )
 
-// Version is the CLI version printed by --version.
-const Version = "0.1.0"
+// Version is the CLI version printed by --version. It is a var so
+// release builds can stamp it with
+// -ldflags -X documents-cli/internal/cli.Version=<version>;
+// plain `go build` keeps the default below.
+var Version = "0.1.0"
 
 // Exit codes.
 const (
@@ -102,6 +105,15 @@ dispatch:
 		return runSection(rest, preRoot, hasPreRoot, cwd, stdin, stdout, stderr)
 	case "link":
 		return runLink(rest, preRoot, hasPreRoot, cwd, stdin, stdout, stderr)
+	case "check", "update":
+		if hasPreRoot {
+			fmt.Fprintf(stderr, "doc %s: --root is not supported for %s\n", subcommand, subcommand)
+			return exitUsage
+		}
+		if subcommand == "check" {
+			return runCheck(rest, stdout, stderr)
+		}
+		return runUpdate(rest, stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "doc: unknown command %q\n", subcommand)
 		printUsage(stderr)
@@ -188,6 +200,12 @@ func runHelp(args []string, stdout, stderr io.Writer) int {
 		case "link":
 			printWriteUsage("link add", stdout)
 			return exitOK
+		case "check":
+			printCheckUsage(stdout)
+			return exitOK
+		case "update":
+			printUpdateUsage(stdout)
+			return exitOK
 		}
 	}
 	fmt.Fprintf(stderr, "doc: unknown help topic %q\n", strings.Join(args, " "))
@@ -207,6 +225,8 @@ Commands:
   new      Create a new note
   section  Edit or add a heading section
   link     Add a link to a file
+  check    Check whether a newer release is available
+  update   Download and install the latest release
   help     Show help
 
 Flags:

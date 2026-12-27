@@ -33,6 +33,8 @@ dependencies beyond the binary itself.
 - [Quick start](#quick-start)
 - [Requirements](#requirements)
 - [Installation](#installation)
+- [Updating](#updating)
+- [Releases](#releases)
 - [AGENTS](#agents)
 - [Uninstallation](#uninstallation)
 - [Root resolution](#root-resolution)
@@ -68,10 +70,11 @@ doc get guide --heading Guide/Install
 - **Go 1.26 or newer** — declared in `go.mod`; `install.sh`
   checks for `go` and exits non-zero (code `1`) if it is
   missing.
-- **git** — only to clone the repository; not needed to build
-  or install from a downloaded archive.
-- **Bash** — `install.sh` and `uninstall.sh` are Bash scripts
-  (Linux, macOS, or WSL).
+- **git** — to clone the repository and to update it with
+  `update.sh`; not needed to build or install from a downloaded
+  archive.
+- **Bash** — `install.sh`, `uninstall.sh`, and `update.sh` are
+  Bash scripts (Linux, macOS, or WSL).
 - A writable `$HOME` (or set `DOC_INSTALL_DIR` /
   `DOC_SKILL_DIR` to a writable directory).
 
@@ -161,6 +164,65 @@ go build -o "$HOME/.local/bin/doc" ./cmd/doc
 Run this from the repository root; it produces the same `doc`
 binary that `install.sh` installs.
 
+## Updating
+
+On another machine, with no checkout, no Go and no cron, check
+whether a newer release is available and install it:
+
+```sh
+doc check
+doc update
+```
+
+`doc check` compares the compiled version against the latest
+GitHub Release and prints the local version, the remote version
+and whether an update is available, the versions are equal, or
+the local version is newer. It exits `0` in all three cases.
+`doc update` downloads the matching prebuilt binary, verifies
+its SHA-256 against `checksums.txt`, and installs it to
+`${DOC_INSTALL_DIR:-$HOME/.local/bin}/doc`; if the installed
+version is already the latest or newer it prints the status and
+exits `0` without downloading. `doc update --check` is an alias
+for `doc check`. The repository defaults to
+`CarlosChiva/documents-cli`; set `DOC_REPO=owner/name` to use
+another one.
+
+### From a Git checkout
+
+From a Git checkout, update the installed `doc` with:
+
+```sh
+./update.sh
+```
+
+This pulls the checkout with `git pull --ff-only`, then
+reinstalls by delegating to `./install.sh` (the same flags are
+accepted and forwarded: `--claude`, `--skill-dir <dir>`, and
+`--skill-dir=<dir>`), and finally verifies the installed binary
+with `doc --version`. `DOC_INSTALL_DIR` and `DOC_SKILL_DIR` are
+inherited by `install.sh` as usual.
+
+`update.sh` aborts with exit code `1` before touching the
+installed binary when the checkout is not a Git work tree (for
+example, a downloaded ZIP), `git` or `go` is missing, `HEAD` is
+detached, tracked files are dirty (untracked files are
+ignored), no upstream is configured, the pull fails, or
+`install.sh` is missing or not executable. Unknown arguments and
+a value-less `--skill-dir` exit with code `2` before pulling.
+To update an archive install, clone the repository and run
+`./install.sh` from the clone instead.
+
+## Releases
+
+Releases are published from `main` by GitHub Actions. To publish
+one, bump `var Version` in `internal/cli/cli.go` by hand and push
+to `main`. The workflow extracts that version, and if the tag
+`v<Version>` does not exist yet it builds prebuilt binaries for
+Linux and macOS on amd64 and arm64 (plus `checksums.txt`) and
+creates the GitHub Release `v<Version>`. Pushing without a bump
+is a no-op: the workflow sees the existing tag and skips the
+build and the release.
+
 ## AGENTS
 
 Instructions for AI agents installing this repository. This
@@ -197,7 +259,8 @@ If `~/documents-cli` already exists, update it instead of
 cloning again:
 
 ```sh
-git -C ~/documents-cli pull
+cd ~/documents-cli
+./update.sh
 ```
 
 A `404` from an unauthenticated request means authentication
@@ -290,7 +353,9 @@ and other skills are never touched.
 
 ## Root resolution
 
-Every command resolves the docs root in this order:
+Every docs command resolves the docs root in this order
+(`check` and `update` are machine commands that take no
+`--root`):
 
 1. `--root <dir>` — wins. Accepted before or after the
    subcommand (`doc --root docs outline x` and
@@ -324,16 +389,20 @@ separators; the `.md` extension is optional.
 | `doc section add <file> --heading <text> [...]` | Add a heading |
 | `doc meta <file> --set key=value [...]` | Edit frontmatter |
 | `doc link add <file> --target <note> [...]` | Insert a `[[...]]` link |
+| `doc check` | Check whether a newer release is available |
+| `doc update [--check]` | Download, verify and install the latest release |
 | `doc help [<command>]`, `doc --version` | Help / version |
 
 `doc help <command>` (or `<command> -h`) shows the exact flags
-for a command.
+for a command. `doc check` and `doc update` are machine
+commands: they take no `--root` and do not need a `docs/`
+directory.
 
 ### Flags
 
 | Flag | Commands | Meaning |
 |------|----------|---------|
-| `--root <dir>` | all | Docs root (before or after the subcommand) |
+| `--root <dir>` | all except `check` and `update` | Docs root (before or after the subcommand) |
 | `--format lines\|json` | `outline`, `search`, `meta`, `links` | Output format (default `lines`) |
 | `--heading <selector>` | `get`, `search`, `links`, `section`, `link add` | Heading path `A/B/C` (or new heading text for `section add`) |
 | `--level N` | `get`, `section`, `section add` | Heading level filter (final heading only) |
@@ -361,6 +430,8 @@ for a command.
 | `--create-target` | `link add` | Create the destination note if unambiguous |
 | `--body <text>`, `--body-file <path>\|-` | `new`, `section` | Body content (inline, file, or stdin) |
 | `--dry-run` | all write commands | Print a unified diff instead of writing |
+| `--check` | `update` | Only report whether an update is available (like `doc check`); downloads nothing |
+| `-h`, `--help` | `check`, `update` | Show the command's usage and exit `0` |
 
 Heading selectors are paths `A/B/C` matched against a heading's
 ancestor chain, case-insensitive by default. A section runs from
@@ -442,6 +513,14 @@ overwrites the skill.
 | `3` | Ambiguous heading selector |
 | `4` | Conflict (e.g. `new` on an existing file) or write error |
 
+- `doc check` exits `0` even when an update is available (also
+  when up to date or the local version is newer); it exits `2`
+  on usage, network, parse or no-release errors.
+- `doc update` exits `0` on success or when already up to date,
+  `2` on usage, network or parse errors fetching the latest
+  release, or when the asset or `checksums.txt` is missing, and
+  `4` on download, checksum, install or verification failure.
+
 ## Limitations
 
 - Setext headings (`Title` underlined with `===` / `---`) are
@@ -466,8 +545,9 @@ Layout:
 - `internal/root/` — docs-root resolution.
 - `internal/write/` — atomic writes and unified diffs.
 - `skills/doc/SKILL.md` — the installed agent skill.
-- `install.sh`, `uninstall.sh` — install and remove the
-  binary and the skill.
+- `install.sh`, `uninstall.sh`, `update.sh` — install,
+  update (pull and reinstall), and remove the binary and the
+  skill.
 
 ```sh
 go build -o /tmp/doc ./cmd/doc

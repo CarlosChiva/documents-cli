@@ -13,7 +13,9 @@ unrelated content.
 
 ## Root resolution
 
-Every command resolves the docs root in this order:
+Every docs command resolves the docs root in this order
+(`check` and `update` are machine commands that take no
+`--root`):
 
 1. `--root <dir>` — wins. Accepted before or after the subcommand
    (`doc --root docs outline x` and `doc outline x --root docs`
@@ -158,6 +160,25 @@ alias when given, inside a `--heading` section or at the end of
 the file. An unresolved target warns on stderr but is still
 inserted; `--create-target` creates the destination note only
 when it is unambiguous.
+
+## Updating `doc` itself
+
+To update `doc` itself, check first, then update:
+
+```sh
+doc check
+doc update
+```
+
+`doc check` compares the compiled version against the latest
+GitHub Release and prints the local and remote versions and
+whether an update is available, the versions are equal, or the
+local version is newer (exit `0` in all three cases).
+`doc update` downloads the matching prebuilt binary, verifies
+its SHA-256 against `checksums.txt`, and installs it to
+`${DOC_INSTALL_DIR:-$HOME/.local/bin}/doc`; `doc update --check`
+only reports, like `doc check`. These are machine commands:
+they take no `--root` and do not need a `docs/` directory.
 
 ## Exit codes
 

@@ -1,0 +1,80 @@
+name: Release
+
+"on":
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+
+      - name: Extract version
+        id: version
+        run: |
+          version=$(grep -E '^var Version = "[^"]*"$' internal/cli/cli.go | head -n 1 | sed -E 's/^var Version = "([^"]*)"$/\1/' || true)
+          if [ -z "$version" ]; then
+            echo "::error::could not extract Version from internal/cli/cli.go"
+            exit 1
+          fi
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::Version '$version' is not major.minor.patch"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Version: $version"
+
+      - name: Check if tag already exists
+        id: tag
+        run: |
+          if git rev-parse -q --verify "refs/tags/v${{ steps.version.outputs.version }}"; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Tag v${{ steps.version.outputs.version }} already exists; skipping release."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build release binaries
+        if: steps.tag.outputs.exists != 'true'
+        run: |
+          set -euo pipefail
+          version="${{ steps.version.outputs.version }}"
+          mkdir -p dist
+          for target in "linux amd64" "linux arm64" "darwin amd64" "darwin arm64"; do
+            set -- $target
+            os=$1
+            arch=$2
+            echo "Building doc_${version}_${os}_${arch}"
+            CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" \
+              go build -ldflags "-X documents-cli/internal/cli.Version=$version" \
+              -o "dist/doc_${version}_${os}_${arch}" ./cmd/doc
+          done
+
+      - name: Generate checksums
+        if: steps.tag.outputs.exists != 'true'
+        working-directory: dist
+        run: |
+          sha256sum doc_* > checksums.txt
+          cat checksums.txt
+
+      - name: Create GitHub release
+        if: steps.tag.outputs.exists != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "v${{ steps.version.outputs.version }}" \
+            dist/doc_* dist/checksums.txt \
+            --title "v${{ steps.version.outputs.version }}" \
+            --generate-notes
