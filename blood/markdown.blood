@@ -31,6 +31,8 @@ pub struct Document {
     pub terminators: Vec<str>,
     pub frontmatter: Option<Frontmatter>,
     pub headings: Vec<Heading>,
+    pub fence_mask: Vec<bool>,
+    pub comment_mask: Vec<bool>,
 }
 
 /// A frontmatter scalar, or a list of scalars. `Null` covers
@@ -277,12 +279,15 @@ pub fn parse(content: str) -> Document {
         .Some(value) => value.end_line,
         .None => 0,
     }
+    let scan = scan_body(lines, start)
     Document {
         source: content.clone(),
         lines,
         terminators: pair.1,
         frontmatter: fm,
-        headings: parse_headings(lines, start),
+        headings: scan.0,
+        fence_mask: scan.1,
+        comment_mask: scan.2,
     }
 }
 
@@ -362,8 +367,18 @@ priv fn parse_atx_heading(line: str, line_no: u64) -> Option<Heading> {
     })
 }
 
-priv fn parse_headings(lines: Vec<str>, start: u64) -> Vec<Heading> {
+/// Single pass over `lines[start:]`: collect ATX headings and
+/// classify each line as inside a fenced code block or a `%%`
+/// comment, exactly as `parse_headings` and `masks` did when run
+/// separately. Lines before `start` are `false` in both masks.
+priv fn scan_body(lines: Vec<str>, start: u64) -> (Vec<Heading>, Vec<bool>, Vec<bool>) {
     let headings: Vec<Heading> = Vec.new()
+    let fence: Vec<bool> = Vec.new()
+    let comment: Vec<bool> = Vec.new()
+    for _ in 0..lines.len() {
+        fence.push(false)
+        comment.push(false)
+    }
     let in_fence = false
     let fence_char = 0u8
     let fence_len = 0u64
@@ -371,12 +386,14 @@ priv fn parse_headings(lines: Vec<str>, start: u64) -> Vec<Heading> {
     for i in start..lines.len() {
         let line = lines[i]
         if in_fence {
+            fence[i] = true
             if is_closing_fence(line, fence_char, fence_len) {
                 in_fence = false
             }
             continue
         }
         if in_comment {
+            comment[i] = true
             if count_needle(line, "%%") % 2 == 1 {
                 in_comment = false
             }
@@ -384,6 +401,7 @@ priv fn parse_headings(lines: Vec<str>, start: u64) -> Vec<Heading> {
         }
         match fence_marker(line) {
             .Some((ch, n)) => {
+                fence[i] = true
                 in_fence = true
                 fence_char = ch
                 fence_len = n
@@ -392,6 +410,7 @@ priv fn parse_headings(lines: Vec<str>, start: u64) -> Vec<Heading> {
             .None => (),
         }
         if trim_left_space_tab(line).starts_with("%%") {
+            comment[i] = true
             if count_needle(line, "%%") % 2 == 1 {
                 in_comment = true
             }
@@ -405,7 +424,7 @@ priv fn parse_headings(lines: Vec<str>, start: u64) -> Vec<Heading> {
             in_comment = true
         }
     }
-    headings
+    (headings, fence, comment)
 }
 
 /// Classify `lines[start:]` as inside a fenced code block
@@ -1025,9 +1044,8 @@ pub fn parse_links(line: str) -> Vec<Link> {
 
 pub fn document_links(d: Document) -> Vec<Link> {
     let start = document_body_start(d)
-    let pair = masks(d.lines, start)
-    let fence = pair.0
-    let comment = pair.1
+    let fence = d.fence_mask
+    let comment = d.comment_mask
     let links: Vec<Link> = Vec.new()
     for i in start..d.lines.len() {
         if fence[i] || comment[i] {
@@ -1138,9 +1156,8 @@ pub fn document_tags(d: Document) -> Vec<Tag> {
         .None => (),
     }
     let start = document_body_start(d)
-    let pair = masks(d.lines, start)
-    let fence = pair.0
-    let comment = pair.1
+    let fence = d.fence_mask
+    let comment = d.comment_mask
     for i in start..d.lines.len() {
         if fence[i] || comment[i] {
             continue

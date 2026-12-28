@@ -5,7 +5,7 @@ description: Read and write documentation in a repository's docs/ directory with
 
 # doc — documentation CLI
 
-`doc` (version `0.1.0`) operates on plain Markdown files. It does
+`doc` (version `0.1.2`) operates on plain Markdown files. It does
 not use the Obsidian app, plugins, or `.obsidian/`. Prefer `doc`
 over reading whole files: it returns only outlines, hits, and
 single sections, which saves tokens and avoids clobbering

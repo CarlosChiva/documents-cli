@@ -22,6 +22,7 @@ pub struct SearchHit {
 
 priv struct SearchMatcher {
     pub query: str,
+    pub lowered: str,
     pub case_sensitive: bool,
     pub re: Option<regex.Matcher>,
 }
@@ -33,7 +34,7 @@ priv fn matcher_match_text(m: SearchMatcher, s: str) -> bool {
             if m.case_sensitive {
                 s.contains(m.query)
             } else {
-                std.text.lower(s).contains(std.text.lower(m.query))
+                std.text.lower(s).contains(m.lowered)
             }
         }
     }
@@ -213,13 +214,14 @@ priv fn run_search(args: Vec<str>, pre_root: str, has_pre: bool, cwd: str) -> u8
     }
     let matcher = SearchMatcher {
         query: query.clone(),
+        lowered: std.text.lower(query),
         case_sensitive,
         re: .None,
     }
     let matcher = if use_regex {
         let pattern = if case_sensitive { query.clone() } else { "(?i)$query" }
         match try regex.Matcher.compile(pattern, regex.CompileOptions {}) {
-            .Ok(re) => SearchMatcher { query: query.clone(), case_sensitive, re: .Some(re) },
+            .Ok(re) => SearchMatcher { query: query.clone(), lowered: std.text.lower(query), case_sensitive, re: .Some(re) },
             .Err(_) => {
                 std.sys.Stdio.eprintln("doc search: invalid regex")
                 return EXIT_USAGE
@@ -302,31 +304,39 @@ priv fn has_tag(document: doc.markdown.Document, tag: str, matcher: SearchMatche
     false
 }
 
-priv fn heading_for_line(document: doc.markdown.Document, line_no: u64) -> Option<doc.markdown.Heading> {
+priv fn headings_by_line(document: doc.markdown.Document) -> Map<u64, doc.markdown.Heading> {
+    let by_line: Map<u64, doc.markdown.Heading> = Map.new()
     for h in document.headings {
-        if h.line == line_no {
-            return .Some(h.clone())
-        }
+        by_line.insert(h.line, h.clone())
     }
-    .None
+    by_line
 }
 
-priv fn tags_for_line(document: doc.markdown.Document, line_no: u64) -> Vec<str> {
-    let names: Vec<str> = Vec.new()
+priv fn tags_by_line(document: doc.markdown.Document) -> Map<u64, Vec<str>> {
+    let by_line: Map<u64, Vec<str>> = Map.new()
     for t in doc.markdown.document_tags(document) {
-        if t.line == line_no {
-            names.push(t.name.clone())
+        match by_line.lookup(t.line) {
+            .Some(names) => {
+                names.push(t.name.clone())
+                by_line.insert(t.line, names)
+            },
+            .None => {
+                let names: Vec<str> = Vec.new()
+                names.push(t.name.clone())
+                by_line.insert(t.line, names)
+            },
         }
     }
-    names
+    by_line
 }
 
 priv fn search_file(document: doc.markdown.Document, display: str, scope: str, context: u64, matcher: SearchMatcher, section_start: u64, section_end: u64) -> Vec<SearchHit> {
-    let masks = doc.markdown.masks(document.lines, doc.markdown.document_body_start(document))
-    let fence = masks.0
-    let comment = masks.1
+    let fence = document.fence_mask
+    let comment = document.comment_mask
+    let headings = headings_by_line(document)
+    let tags_by_line = tags_by_line(document)
     let hits: Vec<SearchHit> = Vec.new()
-    let emitted: Vec<u64> = Vec.new()
+    let emitted: Set<u64> = Set.new()
     let i = 0u64
     while i < document.lines.len() {
         if i < section_start || i >= section_end {
@@ -338,8 +348,11 @@ priv fn search_file(document: doc.markdown.Document, display: str, scope: str, c
             .Some(fm) => i < fm.end_line - 1,
             .None => false,
         }
-        let heading = heading_for_line(document, i + 1)
-        let tags = tags_for_line(document, i + 1)
+        let heading = headings.lookup(i + 1)
+        let tags = match tags_by_line.lookup(i + 1) {
+            .Some(names) => names,
+            .None => Vec.new(),
+        }
         let line_hit = search_line(line, is_frontmatter, heading, fence[i], comment[i], tags, scope, matcher)
         if !line_hit.1 {
             i += 1
@@ -362,18 +375,18 @@ priv fn search_file(document: doc.markdown.Document, display: str, scope: str, c
             }
             while k < i {
                 if !emitted.contains(k) {
-                    emitted.push(k)
+                    emitted.insert(k)
                     hits.push(SearchHit { file: display.clone(), line: k + 1, scope: "ctx", excerpt: trim_ws(document.lines[k]) })
                 }
                 k += 1
             }
-            emitted.push(i)
+            emitted.insert(i)
             hits.push(SearchHit { file: display.clone(), line: i + 1, scope: line_hit.0, excerpt: excerpt.clone() })
             let last = if i + context >= section_end { section_end - 1 } else if i + context >= document.lines.len() { document.lines.len() - 1 } else { i + context }
             let k2 = i + 1
             while k2 <= last && k2 < section_end && k2 < document.lines.len() {
                 if !emitted.contains(k2) {
-                    emitted.push(k2)
+                    emitted.insert(k2)
                     hits.push(SearchHit { file: display.clone(), line: k2 + 1, scope: "ctx", excerpt: trim_ws(document.lines[k2]) })
                 }
                 k2 += 1
@@ -381,7 +394,7 @@ priv fn search_file(document: doc.markdown.Document, display: str, scope: str, c
             i += 1
             continue
         }
-        emitted.push(i)
+        emitted.insert(i)
         hits.push(SearchHit { file: display.clone(), line: i + 1, scope: line_hit.0, excerpt })
         i += 1
     }

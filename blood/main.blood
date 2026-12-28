@@ -73,40 +73,6 @@ priv fn out_usage(text: str) -> bool needs { std.sys.Stdio } {
     ok
 }
 
-/// `--root` occurrences peeled from `args` (last one wins), plus
-/// the remaining arguments.
-pub struct RootFlags {
-    pub value: str,
-    pub present: bool,
-    pub rest: Vec<str>,
-    pub ok: bool,
-}
-
-/// Extract `--root <dir>` and `--root=<dir>` from `args`.
-pub fn parse_root_flags(args: Vec<str>) -> RootFlags {
-    loop (i: u64 = 0, value: str = "", present: bool = false, rest: Vec<str> = Vec.new()) {
-        if i >= args.len() {
-            break RootFlags { value: value.clone(), present, rest: rest.clone(), ok: true }
-        }
-        let arg = args[i]
-        if arg == "--root" {
-            if i + 1 >= args.len() || args[i + 1].is_empty() {
-                break RootFlags { value: value.clone(), present, rest: rest.clone(), ok: false }
-            }
-            continue(i + 2, args[i + 1].clone(), true, rest.clone())
-        }
-        if arg.starts_with("--root=") {
-            let v = arg[7..].clone()
-            if v.is_empty() {
-                break RootFlags { value: value.clone(), present, rest: rest.clone(), ok: false }
-            }
-            continue(i + 1, v, true, rest.clone())
-        }
-        rest.push(arg.clone())
-        continue(i + 1, value.clone(), present, rest.clone())
-    }
-}
-
 pub fn run_help(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
     if args.is_empty() {
         out_usage(USAGE)
@@ -137,7 +103,7 @@ pub fn run_help(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
 }
 
 priv fn run_init(rest: Vec<str>, pre_root: str, has_pre_root: bool, cwd: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let parsed = parse_root_flags(rest)
+    let parsed = doc.args.parse_root_flags(rest)
     if !parsed.ok {
         std.sys.Stdio.eprintln("doc init: --root requires a value")
         return EXIT_USAGE

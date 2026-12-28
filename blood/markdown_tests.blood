@@ -416,3 +416,14 @@ test "masks classify lines" {
     assert pair.0 == [false, true, true, true, false, false, false, false]
     assert pair.1 == [false, false, false, false, true, true, true, false]
 }
+
+test "parse stores masks matching masks" {
+    let d = parse("---\ntitle: T\n---\n# Real\n```\n# Fenced\n```\n%%\n# Hidden\n%%\n## Visible\n")
+    assert d.headings.len() == 2 && d.headings[0].text == "Real" && d.headings[1].text == "Visible"
+    let pair = masks(d.lines, document_body_start(d))
+    assert d.fence_mask == pair.0
+    assert d.comment_mask == pair.1
+    assert d.fence_mask.len() == d.lines.len() && d.comment_mask.len() == d.lines.len()
+    assert d.fence_mask[4] && d.fence_mask[5] && d.fence_mask[6]
+    assert d.comment_mask[7] && d.comment_mask[8] && d.comment_mask[9]
+}

@@ -56,16 +56,14 @@ priv fn print_write_usage(cmd: str) -> () needs { std.sys.Stdio } {
 /// Peel `--root` and handle `-h`/`--help`. Returns the remaining
 /// args and a code: 0 ok, 1 help printed, 2 bad `--root`.
 priv fn strip_root_help(cmd: str, args: Vec<str>) -> (Vec<str>, u8) needs { std.sys.Stdio } {
-    let parsed = parse_root_flags(args)
+    let parsed = doc.args.parse_root_flags(args)
     if !parsed.ok {
         std.sys.Stdio.eprintln("doc $cmd: --root requires a value")
         return (Vec.new(), EXIT_USAGE)
     }
-    for arg in parsed.rest {
-        if arg == "-h" || arg == "--help" {
-            print_write_usage(cmd)
-            return (Vec.new(), 1)
-        }
+    if doc.args.has_help(parsed.rest) {
+        print_write_usage(cmd)
+        return (Vec.new(), 1)
     }
     (parsed.rest, 0)
 }
@@ -74,7 +72,7 @@ priv fn strip_root_help(cmd: str, args: Vec<str>) -> (Vec<str>, u8) needs { std.
 /// (nothing is created), otherwise via the creation fallback
 /// and creating the root tree.
 priv fn resolve_write_root(cmd: str, cwd: str, pre_root: str, has_pre: bool, args: Vec<str>, dry_run: bool) -> (str, u8) needs { std.sys.Fs, std.sys.Stdio } {
-    let parsed = parse_root_flags(args)
+    let parsed = doc.args.parse_root_flags(args)
     if !parsed.ok {
         std.sys.Stdio.eprintln("doc $cmd: --root requires a value")
         return ("", EXIT_USAGE)
@@ -807,7 +805,10 @@ priv fn insert_with_parent(lines: Vec<str>, parent: str, heading: str, level: u6
         let created = false
         let prefix_len = segments.len()
         while prefix_len > 1 {
-            let ancestor: Option<doc.markdown.Section> = match doc.markdown.document_find_section(doc.markdown.parse(join_lines(mut_lines)), std.text.join(segments.slice(0, prefix_len - 1), "/"), doc.markdown.SelectorOptions {}) {
+            // `document` is already `parse(join_lines(mut_lines))`
+            // for this attempt and `mut_lines` is unchanged in
+            // this loop, so reuse it instead of re-parsing.
+            let ancestor: Option<doc.markdown.Section> = match doc.markdown.document_find_section(document, std.text.join(segments.slice(0, prefix_len - 1), "/"), doc.markdown.SelectorOptions {}) {
                 .Ok(s) => .Some(s),
                 .Err(err) => {
                     if err is .Ambiguous { .. } {

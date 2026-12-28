@@ -59,16 +59,14 @@ priv fn single_positional(cmd: str, rest: Vec<str>) -> (str, bool) needs { std.s
 }
 
 priv fn peel_root(cmd: str, args: Vec<str>) -> (str, bool, Vec<str>, u8) needs { std.sys.Stdio } {
-    let parsed = parse_root_flags(args)
+    let parsed = doc.args.parse_root_flags(args)
     if !parsed.ok {
         std.sys.Stdio.eprintln("doc $cmd: --root requires a value")
         return ("", false, Vec.new(), EXIT_USAGE)
     }
-    for arg in parsed.rest {
-        if arg == "-h" || arg == "--help" {
-            print_read_usage(cmd)
-            return ("", false, Vec.new(), 1)
-        }
+    if doc.args.has_help(parsed.rest) {
+        print_read_usage(cmd)
+        return ("", false, Vec.new(), 1)
     }
     (parsed.value, parsed.present, parsed.rest, 0)
 }
@@ -144,6 +142,8 @@ priv fn zero_document() -> doc.markdown.Document {
         terminators: Vec.new(),
         frontmatter: .None,
         headings: Vec.new(),
+        fence_mask: Vec.new(),
+        comment_mask: Vec.new(),
     }
 }
 

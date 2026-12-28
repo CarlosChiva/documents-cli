@@ -1,0 +1,53 @@
+/// Shared argument peeling for `doc` commands: the `--root`
+/// flag. Extracted from `main.blood` so every command peels
+/// `--root` the same way; callers keep their own usage texts
+/// and error messages.
+namespace doc.args
+
+/// `--root` occurrences peeled from `args` (last one wins), plus
+/// the remaining arguments.
+pub struct RootFlags {
+    pub value: str,
+    pub present: bool,
+    pub rest: Vec<str>,
+    pub ok: bool,
+}
+
+/// Extract `--root <dir>` and `--root=<dir>` from `args`.
+/// A `--root` with no following non-empty value, or `--root=`,
+/// yields `ok: false`; the previous value (if any) is kept.
+pub fn parse_root_flags(args: Vec<str>) -> RootFlags {
+    loop (i: u64 = 0, value: str = "", present: bool = false, rest: Vec<str> = Vec.new()) {
+        if i >= args.len() {
+            break RootFlags { value: value.clone(), present, rest: rest.clone(), ok: true }
+        }
+        let arg = args[i]
+        if arg == "--root" {
+            if i + 1 >= args.len() || args[i + 1].is_empty() {
+                break RootFlags { value: value.clone(), present, rest: rest.clone(), ok: false }
+            }
+            continue(i + 2, args[i + 1].clone(), true, rest.clone())
+        }
+        if arg.starts_with("--root=") {
+            let v = arg[7..].clone()
+            if v.is_empty() {
+                break RootFlags { value: value.clone(), present, rest: rest.clone(), ok: false }
+            }
+            continue(i + 1, v, true, rest.clone())
+        }
+        rest.push(arg.clone())
+        continue(i + 1, value.clone(), present, rest.clone())
+    }
+}
+
+/// Whether `-h` or `--help` appears in `args`. Pure check:
+/// callers decide which usage text to print and what exit
+/// code a help request maps to.
+pub fn has_help(args: Vec<str>) -> bool {
+    for arg in args {
+        if arg == "-h" || arg == "--help" {
+            return true
+        }
+    }
+    false
+}

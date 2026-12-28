@@ -1,0 +1,91 @@
+/// Benchmarks for the hot Markdown parsing and link-resolution
+/// paths. Pure `str` fixtures only; no IO. In `namespace doc` so
+/// the `priv` `resolve_link_target` in `links.blood` is reachable,
+/// while the Markdown entry points are reached as `doc.markdown.*`.
+namespace doc
+
+priv const bench_doc: str = "---\ntitle: Bench Doc\ntags:\n  - alpha\n  - beta\n---\n# Alpha\nintro #inline and #a-b_c\n[[Beta]] and ![[Gamma#Section|See Gamma]]\n## Beta\nbeta body #nested/deep\n```\n# fenced heading\n[[Fenced]] #in-fence\n```\n%%\n# hidden heading\n[[Hidden]] #hidden\n%%\n### Gamma\n### Section\ngamma body\n[[Alpha]] [[Missing]] [[Beta]]\n## Delta\n```\ncode with %% inside\n```\ndelta body #delta\n"
+
+pub fn bench_parse(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        let d = doc.markdown.parse(bench_doc)
+        acc = acc.wrapping_add(d.headings.len() + d.lines.len())
+    }
+    acc
+}
+
+pub fn bench_document_links(mut b: std.perf.Bencher) -> u64 {
+    let d = doc.markdown.parse(bench_doc)
+    let acc: u64 = 0
+    while b.step() {
+        acc = acc.wrapping_add(doc.markdown.document_links(d).len())
+    }
+    acc
+}
+
+pub fn bench_document_tags(mut b: std.perf.Bencher) -> u64 {
+    let d = doc.markdown.parse(bench_doc)
+    let acc: u64 = 0
+    while b.step() {
+        acc = acc.wrapping_add(doc.markdown.document_tags(d).len())
+    }
+    acc
+}
+
+pub fn bench_masks(mut b: std.perf.Bencher) -> u64 {
+    let d = doc.markdown.parse(bench_doc)
+    let start = doc.markdown.document_body_start(d)
+    let acc: u64 = 0
+    while b.step() {
+        let pair = doc.markdown.masks(d.lines, start)
+        acc = acc.wrapping_add(pair.0.len() + pair.1.len())
+    }
+    acc
+}
+
+pub fn bench_resolve_link_target(mut b: std.perf.Bencher) -> u64 {
+    let files: Vec<str> = ["documentation/backend/features/blood-cli.md", "documentation/backend/features/delegated-commands.md", "documentation/backend/features/build-and-install.md", "documentation/frontend/index.md", "documentation/backend/index.md"]
+    let index = build_link_index(files)
+    let acc: u64 = 0
+    while b.step() {
+        let pair = resolve_link_target_indexed("blood-cli", "documentation/backend/features/blood-cli.md", index)
+        acc = acc.wrapping_add(pair.0.len() + pair.1.len())
+    }
+    acc
+}
+
+pub fn bench_unified_diff(mut b: std.perf.Bencher) -> u64 {
+    let old_content = ""
+    for i in 0..200 {
+        old_content.push("line $i\n")
+    }
+    let new_content = ""
+    for i in 0..200 {
+        if i == 50 || i == 120 || i == 199 {
+            new_content.push("line $i changed\n")
+        } else {
+            new_content.push("line $i\n")
+        }
+    }
+    let acc: u64 = 0
+    while b.step() {
+        acc = acc.wrapping_add(doc.write.unified_diff("note.md", old_content, new_content).len())
+    }
+    acc
+}
+
+pub fn bench_resolve_link_target_many(mut b: std.perf.Bencher) -> u64 {
+    let files: Vec<str> = Vec.new()
+    for i in 0..199 {
+        files.push("documentation/section-$i/file-$i.md")
+    }
+    files.push("documentation/backend/features/target-file.md")
+    let index = build_link_index(files)
+    let acc: u64 = 0
+    while b.step() {
+        let pair = resolve_link_target_indexed("target-file", "documentation/frontend/index.md", index)
+        acc = acc.wrapping_add(pair.0.len() + pair.1.len())
+    }
+    acc
+}

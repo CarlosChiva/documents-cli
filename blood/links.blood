@@ -98,14 +98,15 @@ priv fn run_links(args: Vec<str>, pre_root: str, has_pre: bool, cwd: str) -> u8 
             }
         }
     }
+    let index = build_link_index(files)
     let entries: Vec<LinkEntry> = Vec.new()
     if direction == "out" || direction == "both" {
-        for entry in out_links(loaded.0, loaded.1, files, typ, heading_pair.1, heading_pair.0) {
+        for entry in out_links(loaded.0, loaded.1, index, typ, heading_pair.1, heading_pair.0) {
             entries.push(entry.clone())
         }
     }
     if direction == "in" || direction == "both" {
-        let incoming = in_links(resolved_root.0, files, loaded.1, typ)
+        let incoming = in_links(resolved_root.0, files, index, loaded.1, typ)
         if direction == "both" {
             for entry in incoming {
                 if !entry_key_seen(entries, entry) {
@@ -137,7 +138,7 @@ priv fn entry_key_seen(entries: Vec<LinkEntry>, entry: LinkEntry) -> bool {
     false
 }
 
-priv fn out_links(document: doc.markdown.Document, display: str, files: Vec<str>, typ: str, has_heading: bool, heading: str) -> Vec<LinkEntry> {
+priv fn out_links(document: doc.markdown.Document, display: str, index: LinkIndex, typ: str, has_heading: bool, heading: str) -> Vec<LinkEntry> {
     let section: Option<doc.markdown.Section> = if has_heading {
         match doc.markdown.document_find_section(document, heading, doc.markdown.SelectorOptions {}) {
             .Ok(s) => .Some(s),
@@ -156,7 +157,7 @@ priv fn out_links(document: doc.markdown.Document, display: str, files: Vec<str>
                 continue
             }
         }
-        let resolved = resolve_link_target(link.target, display, files)
+        let resolved = resolve_link_target_indexed(link.target, display, index)
         entries.push(LinkEntry {
             file: display.clone(),
             line: link.line,
@@ -173,7 +174,7 @@ priv fn out_links(document: doc.markdown.Document, display: str, files: Vec<str>
     entries
 }
 
-priv fn in_links(root_path: str, files: Vec<str>, wanted: str, typ: str) -> Vec<LinkEntry> needs { std.sys.Fs } {
+priv fn in_links(root_path: str, files: Vec<str>, index: LinkIndex, wanted: str, typ: str) -> Vec<LinkEntry> needs { std.sys.Fs } {
     let entries: Vec<LinkEntry> = Vec.new()
     for display in files {
         let full = std.path.join(root_path, display)
@@ -187,7 +188,7 @@ priv fn in_links(root_path: str, files: Vec<str>, wanted: str, typ: str) -> Vec<
             if typ != "all" && link.kind != typ {
                 continue
             }
-            let resolved = resolve_link_target(link.target, display, files)
+            let resolved = resolve_link_target_indexed(link.target, display, index)
             if resolved.1 == "resolved" && resolved.0 == wanted {
                 entries.push(LinkEntry {
                     file: display.clone(),
@@ -285,7 +286,43 @@ priv fn normalize_link_path(target: str) -> Option<str> {
     .Some(cleaned)
 }
 
+/// Indexes over the file list, built once per `run_links`:
+/// exact paths for root-relative/source-relative hits, and
+/// lowercased basenames (in file-list order) for unique-basename
+/// hits. Keys are local file names, so plain `Map`/`Set` suffice.
+priv struct LinkIndex {
+    pub exact: Set<str>,
+    pub by_basename: Map<str, Vec<str>>,
+}
+
+priv fn build_link_index(files: Vec<str>) -> LinkIndex {
+    let exact: Set<str> = Set.new()
+    let by_basename: Map<str, Vec<str>> = Map.new()
+    for f in files {
+        exact.insert(f.clone())
+        let key = std.text.lower(path_base(f))
+        match by_basename.lookup(key) {
+            .Some(matches) => {
+                matches.push(f.clone())
+                by_basename.insert(key, matches)
+            },
+            .None => {
+                let matches: Vec<str> = Vec.new()
+                matches.push(f.clone())
+                by_basename.insert(key, matches)
+            },
+        }
+    }
+    LinkIndex { exact, by_basename }
+}
+
+/// One-shot resolution for callers with a single target (e.g.
+/// `link add`): builds the index from `files`, then resolves.
 priv fn resolve_link_target(target: str, source_display: str, files: Vec<str>) -> (str, str) {
+    resolve_link_target_indexed(target, source_display, build_link_index(files))
+}
+
+priv fn resolve_link_target_indexed(target: str, source_display: str, index: LinkIndex) -> (str, str) {
     let trimmed = trim_ws(target)
     if trimmed.is_empty() {
         return (source_display.clone(), "resolved")
@@ -294,34 +331,26 @@ priv fn resolve_link_target(target: str, source_display: str, files: Vec<str>) -
         .Some(c) => c,
         .None => return ("", "broken"),
     }
-    for f in files {
-        if f == candidate {
-            return (candidate.clone(), "resolved")
-        }
+    if index.exact.contains(candidate) {
+        return (candidate.clone(), "resolved")
     }
     let dir = path_dir(source_display)
     if dir != "." {
         let rel = std.path.normalize(std.path.join(dir, candidate))
-        if !rel.starts_with("../") && rel != ".." {
-            for f in files {
-                if f == rel {
-                    return (rel.clone(), "resolved")
-                }
+        if !rel.starts_with("../") && rel != ".." && index.exact.contains(rel) {
+            return (rel.clone(), "resolved")
+        }
+    }
+    match index.by_basename.lookup(std.text.lower(path_base(candidate))) {
+        .Some(matches) => {
+            if matches.len() == 1 {
+                return (matches[0].clone(), "resolved")
             }
-        }
+            if matches.is_empty() {
+                return ("", "broken")
+            }
+            ("", "ambiguous")
+        },
+        .None => ("", "broken"),
     }
-    let base = path_base(candidate)
-    let matches: Vec<str> = Vec.new()
-    for f in files {
-        if std.text.lower(path_base(f)) == std.text.lower(base) {
-            matches.push(f.clone())
-        }
-    }
-    if matches.len() == 1 {
-        return (matches[0].clone(), "resolved")
-    }
-    if matches.is_empty() {
-        return ("", "broken")
-    }
-    ("", "ambiguous")
 }

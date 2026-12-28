@@ -6,7 +6,7 @@ namespace doc
 /// Dispatch `meta` to the writing form when write flags are
 /// present, and to the read form otherwise.
 priv fn run_meta_entry(args: Vec<str>, pre_root: str, has_pre: bool, cwd: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let parsed = parse_root_flags(args)
+    let parsed = doc.args.parse_root_flags(args)
     if parsed.ok {
         for arg in parsed.rest {
             if arg == "--set" || arg == "--unset" || arg == "--add-tag" || arg == "--remove-tag" ||

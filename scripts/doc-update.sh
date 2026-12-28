@@ -134,7 +134,7 @@ elif [ -n "$SELF_DIR" ] && [ -x "$SELF_DIR/doc" ]; then
     esac
 fi
 if [ -z "$LOCAL" ]; then
-    LOCAL="0.1.0"
+    LOCAL="0.1.2"
 fi
 
 if ! command -v curl >/dev/null 2>&1; then
