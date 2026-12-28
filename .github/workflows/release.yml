@@ -118,16 +118,12 @@ jobs:
             arch: arm64
             runner: macos-latest
             target: ""
-          # Intel (macos-13/macos-14-intel) runners are retired, so
-          # darwin/amd64 is cross-built from the arm64 macOS runner
-          # with --target x86_64-apple-darwin.
-          # macos-15 (arm64) instead of macos-latest for this leg:
-          # macos-latest pools were short in Dec 2026 samples, and
-          # macOS 15 is the floor for the macos-x64 cross target.
-          - os: darwin
-            arch: amd64
-            runner: macos-15
-            target: x86_64-apple-darwin
+          # darwin/amd64 intentionally NOT in this matrix: Intel
+          # (macos-13/macos-14-intel) runners are retired, so it
+          # would be cross-built from an arm64 macOS runner, and
+          # both macos-latest and macos-15 pools were queueing
+          # >10 min (jobs never picked up) in Dec 2026 runs,
+          # blocking publish for the other three targets.
     steps:
       - name: Checkout
         uses: actions/checkout@v4
