@@ -121,9 +121,12 @@ jobs:
           # Intel (macos-13/macos-14-intel) runners are retired, so
           # darwin/amd64 is cross-built from the arm64 macOS runner
           # with --target x86_64-apple-darwin.
+          # macos-15 (arm64) instead of macos-latest for this leg:
+          # macos-latest pools were short in Dec 2026 samples, and
+          # macOS 15 is the floor for the macos-x64 cross target.
           - os: darwin
             arch: amd64
-            runner: macos-latest
+            runner: macos-15
             target: x86_64-apple-darwin
     steps:
       - name: Checkout
