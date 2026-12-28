@@ -1,0 +1,327 @@
+/// `doc links`: outgoing links, inbound backlinks, or both,
+/// with root-relative, source-relative and unique-basename
+/// resolution. Reads never create anything.
+namespace doc
+
+priv const LINKS_USAGE: str = """
+Usage: doc links <file> [--direction out|in|both] [--type link|embed|all]
+                       [--heading <selector>] [--format lines|json]
+
+List links out of, or in to, <file>. Lines format:
+source:line:status:kind:raw. JSON objects carry file, line, raw,
+target, resolved, status, kind, heading, block and alias.
+"""
+
+@derive(std.Json)
+pub struct LinkEntry {
+    pub file: str,
+    pub line: u64,
+    pub raw: str,
+    pub target: str,
+    pub resolved: str,
+    pub status: str,
+    pub kind: str,
+    pub heading: str,
+    pub block: str,
+    pub alias: str,
+}
+
+priv fn run_links(args: Vec<str>, pre_root: str, has_pre: bool, cwd: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let peeled = peel_root("links", args)
+    if peeled.3 == 1 {
+        return EXIT_OK
+    }
+    if peeled.3 != 0 {
+        return peeled.3
+    }
+    let heading_pair = extract_string_flag(peeled.2, "heading")
+    if !heading_pair.3 {
+        std.sys.Stdio.eprintln("doc links: --heading requires a non-empty value")
+        return EXIT_USAGE
+    }
+    let direction_pair = extract_string_flag(heading_pair.2, "direction")
+    if !direction_pair.3 {
+        std.sys.Stdio.eprintln("doc links: --direction requires a value")
+        return EXIT_USAGE
+    }
+    let direction = if direction_pair.1 { direction_pair.0 } else { "out" }
+    let type_pair = extract_string_flag(direction_pair.2, "type")
+    if !type_pair.3 {
+        std.sys.Stdio.eprintln("doc links: --type requires a value")
+        return EXIT_USAGE
+    }
+    let typ = if type_pair.1 { type_pair.0 } else { "all" }
+    let format_pair = parse_format_flag(type_pair.2)
+    if !format_pair.2 {
+        std.sys.Stdio.eprintln("doc links: --format must be lines or json")
+        return EXIT_USAGE
+    }
+    let format = if format_pair.0 != "" { format_pair.0 } else { "lines" }
+    if direction != "out" && direction != "in" && direction != "both" {
+        std.sys.Stdio.eprintln("doc links: --direction must be out, in or both")
+        return EXIT_USAGE
+    }
+    if typ != "link" && typ != "embed" && typ != "all" {
+        std.sys.Stdio.eprintln("doc links: --type must be link, embed or all")
+        return EXIT_USAGE
+    }
+    let file = single_positional("links", format_pair.1)
+    if !file.1 {
+        return EXIT_USAGE
+    }
+    let loaded = resolve_and_load("links", cwd, pre_root, has_pre, peeled.0, peeled.1, file.0)
+    if loaded.3 != EXIT_OK {
+        return loaded.3
+    }
+    let pair = effective_root(pre_root, has_pre, peeled.0, peeled.1)
+    let resolved_root = doc.root.resolve_read_root(cwd, pair.0, pair.1)
+    if resolved_root.1 != EXIT_OK {
+        return resolved_root.1
+    }
+    let files = match walk_markdown_files(resolved_root.0) {
+        .Ok(listed) => listed,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("doc links: cannot scan root")
+            return EXIT_USAGE
+        }
+    }
+    if heading_pair.1 && direction != "in" {
+        match doc.markdown.document_find_section(loaded.0, heading_pair.0, doc.markdown.SelectorOptions {}) {
+            .Ok(_) => (),
+            .Err(err) => {
+                if err is .Ambiguous { .. } {
+                    std.sys.Stdio.eprintln("doc links: ${ambiguous_message(err)}")
+                    return EXIT_AMBIGUOUS
+                }
+                std.sys.Stdio.eprintln("doc links: ${selector_detail(err)}")
+                return EXIT_USAGE
+            }
+        }
+    }
+    let entries: Vec<LinkEntry> = Vec.new()
+    if direction == "out" || direction == "both" {
+        for entry in out_links(loaded.0, loaded.1, files, typ, heading_pair.1, heading_pair.0) {
+            entries.push(entry.clone())
+        }
+    }
+    if direction == "in" || direction == "both" {
+        let incoming = in_links(resolved_root.0, files, loaded.1, typ)
+        if direction == "both" {
+            for entry in incoming {
+                if !entry_key_seen(entries, entry) {
+                    entries.push(entry.clone())
+                }
+            }
+        } else {
+            for entry in incoming {
+                entries.push(entry.clone())
+            }
+        }
+    }
+    if format == "json" {
+        out("${std.json.encode(entries)}\n")
+        return EXIT_OK
+    }
+    for entry in entries {
+        out("${entry.file}:${entry.line}:${entry.status}:${entry.kind}:${entry.raw}\n")
+    }
+    EXIT_OK
+}
+
+priv fn entry_key_seen(entries: Vec<LinkEntry>, entry: LinkEntry) -> bool {
+    for seen in entries {
+        if seen.file == entry.file && seen.line == entry.line && seen.raw == entry.raw {
+            return true
+        }
+    }
+    false
+}
+
+priv fn out_links(document: doc.markdown.Document, display: str, files: Vec<str>, typ: str, has_heading: bool, heading: str) -> Vec<LinkEntry> {
+    let section: Option<doc.markdown.Section> = if has_heading {
+        match doc.markdown.document_find_section(document, heading, doc.markdown.SelectorOptions {}) {
+            .Ok(s) => .Some(s),
+            .Err(_) => .None,
+        }
+    } else {
+        .None
+    }
+    let entries: Vec<LinkEntry> = Vec.new()
+    for link in doc.markdown.document_links(document) {
+        if typ != "all" && link.kind != typ {
+            continue
+        }
+        if section is .Some(s) {
+            if link.line - 1 < s.start || link.line - 1 >= s.end {
+                continue
+            }
+        }
+        let resolved = resolve_link_target(link.target, display, files)
+        entries.push(LinkEntry {
+            file: display.clone(),
+            line: link.line,
+            raw: link.raw.clone(),
+            target: link.target.clone(),
+            resolved: resolved.0,
+            status: resolved.1,
+            kind: link.kind.clone(),
+            heading: link.heading.clone(),
+            block: link.block.clone(),
+            alias: link.alias.clone(),
+        })
+    }
+    entries
+}
+
+priv fn in_links(root_path: str, files: Vec<str>, wanted: str, typ: str) -> Vec<LinkEntry> needs { std.sys.Fs } {
+    let entries: Vec<LinkEntry> = Vec.new()
+    for display in files {
+        let full = std.path.join(root_path, display)
+        let raw = try {
+            std.sys.Fs.read_text(full)?
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => continue,
+        }
+        let document = doc.markdown.parse(raw)
+        for link in doc.markdown.document_links(document) {
+            if typ != "all" && link.kind != typ {
+                continue
+            }
+            let resolved = resolve_link_target(link.target, display, files)
+            if resolved.1 == "resolved" && resolved.0 == wanted {
+                entries.push(LinkEntry {
+                    file: display.clone(),
+                    line: link.line,
+                    raw: link.raw.clone(),
+                    target: link.target.clone(),
+                    resolved: resolved.0,
+                    status: resolved.1,
+                    kind: link.kind.clone(),
+                    heading: link.heading.clone(),
+                    block: link.block.clone(),
+                    alias: link.alias.clone(),
+                })
+            }
+        }
+    }
+    entries
+}
+
+// --- Link target resolution ----------------------------------------------
+
+priv fn path_dir(p: str) -> str {
+    let last = 0u64
+    let found = false
+    for i in 0..p.len() {
+        if p.byte(i) == 47 {
+            last = i
+            found = true
+        }
+    }
+    if !found {
+        return "."
+    }
+    if last == 0 {
+        return "/"
+    }
+    p[0..last].clone()
+}
+
+priv fn path_base(p: str) -> str {
+    let last = 0u64
+    let found = false
+    for i in 0..p.len() {
+        if p.byte(i) == 47 {
+            last = i
+            found = true
+        }
+    }
+    if !found {
+        return p.clone()
+    }
+    p[last + 1..].clone()
+}
+
+priv fn path_ext(p: str) -> str {
+    let base = path_base(p)
+    let dot = 0u64
+    let found = false
+    for i in 0..base.len() {
+        if base.byte(i) == 46 {
+            dot = i
+            found = true
+        }
+    }
+    if !found {
+        return ""
+    }
+    base[dot..].clone()
+}
+
+priv fn link_path_part(target: str) -> str {
+    let i = 0u64
+    while i < target.len() {
+        if target.byte(i) == 35 || target.byte(i) == 124 {
+            return target[0..i].clone()
+        }
+        i += 1
+    }
+    target.clone()
+}
+
+priv fn normalize_link_path(target: str) -> Option<str> {
+    let stripped = if target.starts_with("/") { target[1..].clone() } else { target.clone() }
+    let cleaned = std.path.normalize(stripped)
+    if cleaned == "." {
+        return .None
+    }
+    let ext = path_ext(cleaned)
+    if ext.is_empty() {
+        return .Some("$cleaned.md")
+    }
+    if std.text.lower(ext) != ".md" {
+        return .None
+    }
+    .Some(cleaned)
+}
+
+priv fn resolve_link_target(target: str, source_display: str, files: Vec<str>) -> (str, str) {
+    let trimmed = trim_ws(target)
+    if trimmed.is_empty() {
+        return (source_display.clone(), "resolved")
+    }
+    let candidate = match normalize_link_path(link_path_part(trimmed)) {
+        .Some(c) => c,
+        .None => return ("", "broken"),
+    }
+    for f in files {
+        if f == candidate {
+            return (candidate.clone(), "resolved")
+        }
+    }
+    let dir = path_dir(source_display)
+    if dir != "." {
+        let rel = std.path.normalize(std.path.join(dir, candidate))
+        if !rel.starts_with("../") && rel != ".." {
+            for f in files {
+                if f == rel {
+                    return (rel.clone(), "resolved")
+                }
+            }
+        }
+    }
+    let base = path_base(candidate)
+    let matches: Vec<str> = Vec.new()
+    for f in files {
+        if std.text.lower(path_base(f)) == std.text.lower(base) {
+            matches.push(f.clone())
+        }
+    }
+    if matches.len() == 1 {
+        return (matches[0].clone(), "resolved")
+    }
+    if matches.is_empty() {
+        return ("", "broken")
+    }
+    ("", "ambiguous")
+}

@@ -76,8 +76,8 @@ if ! command -v git >/dev/null 2>&1; then
     echo "update.sh: git is not installed (required to update)" >&2
     exit 1
 fi
-if ! command -v go >/dev/null 2>&1; then
-    echo "update.sh: go is not installed (required to build doc)" >&2
+if ! command -v blood >/dev/null 2>&1; then
+    echo "update.sh: blood is not installed (required to build doc)" >&2
     exit 1
 fi
 if ! git -C "$SCRIPT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then

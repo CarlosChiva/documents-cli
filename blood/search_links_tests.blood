@@ -1,0 +1,205 @@
+/// Tests for link-scoped search, exercised through
+/// `run_with_cwd` with a real (temporary) filesystem.
+namespace doc
+
+priv fn write_search_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes: Vec<u8> = Vec.new()
+    for i in 0..text.len() {
+        bytes.push(text.byte(i))
+    }
+    std.sys.Fs.write(path, bytes)?
+}
+
+priv fn write_fixture(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
+    std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+    write_search_text(path, text)?
+}
+
+priv fn check_search_run(args: Vec<str>, cwd: str, want_code: u8, want_out: str) needs { std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Fs, std.sys.Process } fails { std.Malformed } {
+    let code = run_with_cwd(args, cwd)
+    let out = std.sys.Stdio.Capture.stdout_text()?
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    assert code == want_code
+    assert out == want_out
+}
+
+priv fn make_search_fixture(docs: str) needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
+    write_fixture(std.path.join(docs, "a.md"), "---\ntitle: Alpha Note\ntags:\n  - alpha\n  - shared\n---\n# Alpha\nalpha body needle here\n## Beta\nbeta body\n#gamma tagline\n%% hidden needle %%\n")?
+    write_fixture(std.path.join(docs, "b.md"), "# B\nlinks to [[a]] and [[sub/c#Section|See C]] and [[Missing]] and [[a]] again\n![[a#Beta]]\nrelative [[sub/c]]\n")?
+    write_fixture(std.path.join(std.path.join(docs, "sub"), "a.md"), "# Sub A\nsub alpha needle\n")?
+    write_fixture(std.path.join(std.path.join(docs, "sub"), "c.md"), "# Section\nsee [[../a]] and ![[../a]]\nneedle in c\n")?
+    write_fixture(std.path.join(std.path.join(docs, "p"), "dup.md"), "# Dup P\n")?
+    write_fixture(std.path.join(std.path.join(docs, "q"), "dup.md"), "# Dup Q\n")?
+    write_fixture(std.path.join(docs, "d.md"), "# D\nsee [[dup]] here\n")?
+    write_fixture(std.path.join(std.path.join(docs, ".hidden"), "x.md"), "# Hidden\nneedle hidden\n")?
+    write_search_text(std.path.join(docs, "notes.txt"), "needle in txt\n")?
+}
+
+test "search scopes" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("doc-search")?
+        defer std.test.TempDir.close_quiet(move t)
+        let docs = std.path.join(std.test.TempDir.path(t), "docs")
+        make_search_fixture(docs)?
+        check_search_run(["search", "Beta", "--scope", "headings"], docs, 0, "a.md:9:headings:Beta\n")?
+        check_search_run(["search", "needle", "--scope", "body"], docs, 0, "a.md:8:body:alpha body needle here\nsub/a.md:2:body:sub alpha needle\nsub/c.md:3:body:needle in c\n")?
+        check_search_run(["search", "Alpha Note", "--scope", "frontmatter"], docs, 0, "a.md:2:frontmatter:title: Alpha Note\n")?
+        check_search_run(["search", "[[a]]", "--scope", "links"], docs, 0, "b.md:2:links:links to [[a]] and [[sub/c#Section|See C]] and [[Missing]] and [[a]] again\n")?
+        check_search_run(["search", "alpha", "--scope", "tags"], docs, 0, "a.md:4:tags:- alpha\n")?
+        check_search_run(["search", "gamma", "--scope", "tags"], docs, 0, "a.md:11:tags:#gamma tagline\n")?
+        check_search_run(["search", "no-such-word", "--scope", "body"], docs, 0, "")?
+        check_search_run(["search", "alpha", "body", "--scope", "body"], docs, 0, "a.md:8:body:alpha body needle here\n")?
+    }
+}
+
+test "search filters" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("doc-search")?
+        defer std.test.TempDir.close_quiet(move t)
+        let docs = std.path.join(std.test.TempDir.path(t), "docs")
+        make_search_fixture(docs)?
+        check_search_run(["search", "needle", "--scope", "body", "--path", "sub/**"], docs, 0, "sub/a.md:2:body:sub alpha needle\nsub/c.md:3:body:needle in c\n")?
+        check_search_run(["search", "needle", "--scope", "body", "--path", "*.md"], docs, 0, "a.md:8:body:alpha body needle here\n")?
+        check_search_run(["search", "needle", "--scope", "body", "--path", "sub/a.md", "--path", "sub/c.md"], docs, 0, "sub/a.md:2:body:sub alpha needle\nsub/c.md:3:body:needle in c\n")?
+        check_search_run(["search", "needle", "--scope", "body", "--tag", "alpha"], docs, 0, "a.md:8:body:alpha body needle here\n")?
+        check_search_run(["search", "needle", "--scope", "body", "--heading", "Alpha"], docs, 0, "a.md:8:body:alpha body needle here\n")?
+        check_search_run(["search", "needle", "--scope", "body", "--heading", "Beta"], docs, 0, "")?
+        check_search_run(["search", "needle", "--scope", "body", "--max", "1"], docs, 0, "a.md:8:body:alpha body needle here\n")?
+        let code = run_with_cwd(["search", "needle", "--scope", "body", "--max", "0"], docs)
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert code == 0 && out.contains("sub/c.md:3")
+        let code2 = run_with_cwd(["search", "NEEDLE", "--scope", "body"], docs)
+        let out2 = std.sys.Stdio.Capture.stdout_text()?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert code2 == 0 && out2.contains("a.md:8:body")
+        check_search_run(["search", "NEEDLE", "--scope", "body", "--case-sensitive"], docs, 0, "")?
+        check_search_run(["search", "^sub.*needle", "--scope", "body", "--regex"], docs, 0, "sub/a.md:2:body:sub alpha needle\n")?
+        check_search_run(["search", "[", "--regex"], docs, 2, "")?
+    }
+}
+
+test "search heading case sensitive" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("doc-search")?
+        defer std.test.TempDir.close_quiet(move t)
+        let docs = std.path.join(std.test.TempDir.path(t), "docs")
+        make_search_fixture(docs)?
+        check_search_run(["search", "needle", "--scope", "body", "--heading", "alpha"], docs, 0, "a.md:8:body:alpha body needle here\n")?
+        check_search_run(["search", "needle", "--scope", "body", "--heading", "alpha", "--case-sensitive"], docs, 0, "")?
+        check_search_run(["search", "needle", "--scope", "body", "--heading", "Alpha", "--case-sensitive"], docs, 0, "a.md:8:body:alpha body needle here\n")?
+    }
+}
+
+test "search tags exclude fences" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("doc-search-fence")?
+        defer std.test.TempDir.close_quiet(move t)
+        let docs = std.path.join(std.test.TempDir.path(t), "docs")
+        write_fixture(std.path.join(docs, "f.md"), "# F\nvisible #real\n```\n#hidden-fence\n```\n")?
+        check_search_run(["search", "hidden-fence", "--scope", "tags"], docs, 0, "")?
+        check_search_run(["search", "needle", "--scope", "body", "--tag", "hidden-fence"], docs, 0, "")?
+        check_search_run(["search", "real", "--scope", "tags"], docs, 0, "f.md:2:tags:visible #real\n")?
+    }
+}
+
+test "search context and json" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("doc-search")?
+        defer std.test.TempDir.close_quiet(move t)
+        let docs = std.path.join(std.test.TempDir.path(t), "docs")
+        make_search_fixture(docs)?
+        check_search_run(["search", "needle", "--scope", "body", "--path", "sub/c.md", "--context", "1"], docs, 0, "sub/c.md:2:ctx:see [[../a]] and ![[../a]]\nsub/c.md:3:body:needle in c\n")?
+        let code = run_with_cwd(["search", "needle", "--scope", "body", "--path", "sub/c.md", "--format", "json"], docs)
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert code == 0
+        let hits = std.json.decode<Vec<SearchHit>>(out)?
+        assert hits.len() == 1 && hits[0].file == "sub/c.md" && hits[0].scope == "body"
+        check_search_run(["search", "zzz", "--format", "json"], docs, 0, "[]\n")?
+    }
+}
+
+test "search errors" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("doc-search")?
+        defer std.test.TempDir.close_quiet(move t)
+        let docs = std.path.join(std.test.TempDir.path(t), "docs")
+        make_search_fixture(docs)?
+        let bad: Vec<Vec<str>> = Vec.new()
+        bad.push(["search"])
+        bad.push(["search", "x", "--scope", "bogus"])
+        bad.push(["search", "x", "--max", "-1"])
+        bad.push(["search", "x", "--context", "-1"])
+        bad.push(["search", "x", "--path", "["])
+        bad.push(["search", "x", "--heading", "A//B"])
+        bad.push(["search", "x", "--format", "yaml"])
+        for args in bad {
+            check_search_run(args, docs, 2, "")?
+        }
+        let bare = std.test.TempDir.with_prefix("doc-search-bare")?
+        defer std.test.TempDir.close_quiet(move bare)
+        assert run_with_cwd(["search", "x"], std.test.TempDir.path(bare)) == 2
+    }
+}
+
+test "links out" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("doc-search")?
+        defer std.test.TempDir.close_quiet(move t)
+        let docs = std.path.join(std.test.TempDir.path(t), "docs")
+        make_search_fixture(docs)?
+        check_search_run(["links", "b"], docs, 0, "b.md:2:resolved:link:[[a]]\nb.md:2:resolved:link:[[sub/c#Section|See C]]\nb.md:2:broken:link:[[Missing]]\nb.md:2:resolved:link:[[a]]\nb.md:3:resolved:embed:![[a#Beta]]\nb.md:4:resolved:link:[[sub/c]]\n")?
+        check_search_run(["links", "d"], docs, 0, "d.md:2:ambiguous:link:[[dup]]\n")?
+        check_search_run(["links", "b", "--type", "embed"], docs, 0, "b.md:3:resolved:embed:![[a#Beta]]\n")?
+        check_search_run(["links", "sub/c"], docs, 0, "sub/c.md:2:resolved:link:[[../a]]\nsub/c.md:2:resolved:embed:![[../a]]\n")?
+    }
+}
+
+test "links json" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("doc-search")?
+        defer std.test.TempDir.close_quiet(move t)
+        let docs = std.path.join(std.test.TempDir.path(t), "docs")
+        make_search_fixture(docs)?
+        let code = run_with_cwd(["links", "b", "--format", "json"], docs)
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert code == 0
+        let entries = std.json.decode<Vec<LinkEntry>>(out)?
+        assert entries.len() == 6
+        assert entries[1].resolved == "sub/c.md" && entries[1].heading == "Section" && entries[1].alias == "See C"
+        assert entries[0].resolved == "a.md" && entries[0].status == "resolved"
+        assert entries[4].kind == "embed" && entries[4].heading == "Beta"
+    }
+}
+
+test "links in and both" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("doc-search")?
+        defer std.test.TempDir.close_quiet(move t)
+        let docs = std.path.join(std.test.TempDir.path(t), "docs")
+        make_search_fixture(docs)?
+        check_search_run(["links", "sub/c", "--direction", "in"], docs, 0, "b.md:2:resolved:link:[[sub/c#Section|See C]]\nb.md:4:resolved:link:[[sub/c]]\n")?
+        check_search_run(["links", "a", "--direction", "in"], docs, 0, "b.md:2:resolved:link:[[a]]\nb.md:2:resolved:link:[[a]]\nb.md:3:resolved:embed:![[a#Beta]]\nsub/c.md:2:resolved:link:[[../a]]\nsub/c.md:2:resolved:embed:![[../a]]\n")?
+        check_search_run(["links", "sub/c", "--direction", "both"], docs, 0, "sub/c.md:2:resolved:link:[[../a]]\nsub/c.md:2:resolved:embed:![[../a]]\nb.md:2:resolved:link:[[sub/c#Section|See C]]\nb.md:4:resolved:link:[[sub/c]]\n")?
+    }
+}
+
+test "links errors" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("doc-search")?
+        defer std.test.TempDir.close_quiet(move t)
+        let docs = std.path.join(std.test.TempDir.path(t), "docs")
+        make_search_fixture(docs)?
+        let bad: Vec<Vec<str>> = Vec.new()
+        bad.push(["links", "missing"])
+        bad.push(["links", "b", "--direction", "sideways"])
+        bad.push(["links", "b", "--type", "weird"])
+        bad.push(["links", "b", "--heading", "Missing"])
+        for args in bad {
+            check_search_run(args, docs, 2, "")?
+        }
+    }
+}

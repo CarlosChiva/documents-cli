@@ -8,29 +8,27 @@ permissions:
   contents: write
 
 jobs:
-  release:
+  prepare:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      exists: ${{ steps.tag.outputs.exists }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: "1.26"
-
       - name: Extract version
         id: version
         run: |
-          version=$(grep -E '^var Version = "[^"]*"$' internal/cli/cli.go | head -n 1 | sed -E 's/^var Version = "([^"]*)"$/\1/' || true)
+          version=$(grep -E '^[[:space:]]*version: "[^"]*"$' blood/package.blood | head -n 1 | sed -E 's/^[[:space:]]*version: "([^"]*)"$/\1/' || true)
           if [ -z "$version" ]; then
-            echo "::error::could not extract Version from internal/cli/cli.go"
+            echo "::error::could not extract version from blood/package.blood"
             exit 1
           fi
           if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
-            echo "::error::Version '$version' is not major.minor.patch"
+            echo "::error::version '$version' in blood/package.blood is not major.minor.patch"
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
@@ -46,35 +44,137 @@ jobs:
             echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Build release binaries
-        if: steps.tag.outputs.exists != 'true'
+  build:
+    needs: prepare
+    if: needs.prepare.outputs.exists != 'true'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: linux
+            arch: amd64
+            runner: ubuntu-latest
+            target: ""
+          - os: linux
+            arch: arm64
+            runner: ubuntu-24.04-arm
+            target: ""
+          - os: darwin
+            arch: arm64
+            runner: macos-latest
+            target: ""
+          # Intel (macos-13/macos-14-intel) runners are retired, so
+          # darwin/amd64 is cross-built from the arm64 macOS runner
+          # with --target x86_64-apple-darwin.
+          - os: darwin
+            arch: amd64
+            runner: macos-latest
+            target: x86_64-apple-darwin
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # The official installer installs a shim at
+      # $HOME/.blood/bin/blood (not $HOME/.local/bin), so that
+      # directory is added to PATH for the following steps.
+      - name: Install Blood 0.0.23
         run: |
-          set -euo pipefail
-          version="${{ steps.version.outputs.version }}"
+          curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh -o /tmp/blood-install.sh
+          sh /tmp/blood-install.sh --version 0.0.23
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Generate version
+        run: ./scripts/gen-version.sh
+
+      - name: Fetch dependencies
+        working-directory: blood
+        run: blood pkg fetch
+
+      - name: Build release binary
+        working-directory: blood
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          mkdir -p ../dist
+          if [ -n "${{ matrix.target }}" ]; then
+            blood build --release --target "${{ matrix.target }}" -o "../dist/doc_${VERSION}_${{ matrix.os }}_${{ matrix.arch }}"
+          else
+            blood build --release -o "../dist/doc_${VERSION}_${{ matrix.os }}_${{ matrix.arch }}"
+          fi
+
+      # Guard against a silently ignored --target: the built
+      # asset must actually be for the matrix architecture.
+      - name: Verify architecture
+        working-directory: blood
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          asset="../dist/doc_${VERSION}_${{ matrix.os }}_${{ matrix.arch }}"
+          info="$(file "$asset")"
+          echo "$info"
+          case "${{ matrix.arch }}" in
+            amd64)
+              case "$info" in
+                *x86_64*|*x86-64*) ;;
+                *) echo "::error::built asset $asset is not amd64: $info"; exit 1 ;;
+              esac
+              ;;
+            arm64)
+              case "$info" in
+                *arm64*|*aarch64*) ;;
+                *) echo "::error::built asset $asset is not arm64: $info"; exit 1 ;;
+              esac
+              ;;
+            *)
+              echo "::error::unknown matrix arch ${{ matrix.arch }}"
+              exit 1
+              ;;
+          esac
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: doc-${{ matrix.os }}-${{ matrix.arch }}
+          path: dist/doc_${{ needs.prepare.outputs.version }}_${{ matrix.os }}_${{ matrix.arch }}
+          if-no-files-found: error
+
+  publish:
+    needs: [prepare, build]
+    if: needs.prepare.outputs.exists != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: doc-*
+          path: dist
+          merge-multiple: true
+
+      - name: Copy helper scripts
+        run: |
           mkdir -p dist
-          for target in "linux amd64" "linux arm64" "darwin amd64" "darwin arm64"; do
-            set -- $target
-            os=$1
-            arch=$2
-            echo "Building doc_${version}_${os}_${arch}"
-            CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" \
-              go build -ldflags "-X documents-cli/internal/cli.Version=$version" \
-              -o "dist/doc_${version}_${os}_${arch}" ./cmd/doc
-          done
+          cp scripts/doc-check.sh scripts/doc-update.sh scripts/doc-uninstall.sh dist/
+          chmod +x dist/doc-*.sh
 
       - name: Generate checksums
-        if: steps.tag.outputs.exists != 'true'
         working-directory: dist
         run: |
-          sha256sum doc_* > checksums.txt
+          sha256sum doc_* doc-*.sh > checksums.txt
           cat checksums.txt
 
       - name: Create GitHub release
-        if: steps.tag.outputs.exists != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "v${{ steps.version.outputs.version }}" \
-            dist/doc_* dist/checksums.txt \
-            --title "v${{ steps.version.outputs.version }}" \
+          gh release create "v${{ needs.prepare.outputs.version }}" \
+            dist/doc_* dist/doc-*.sh dist/checksums.txt \
+            --title "v${{ needs.prepare.outputs.version }}" \
             --generate-notes

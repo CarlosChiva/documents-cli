@@ -1,0 +1,280 @@
+/// Safe file replacement for the write commands: temp file in
+/// the same directory + rename, permissions (0644 for new files,
+/// preserved for existing), and re-read verification with
+/// restoration on failure. Unified diffs are rendered here too.
+namespace doc.write
+
+priv fn str_to_bytes(s: str) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.new()
+    for i in 0..s.len() {
+        bytes.push(s.byte(i))
+    }
+    bytes
+}
+
+priv fn bytes_equal(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Write `bytes` to `path` through a sibling temp file created
+/// with `mode`, then rename it over `path`. Returns false on any
+/// failure (the temp file is removed on pre-rename failures).
+priv fn atomic_write(path: str, bytes: Vec<u8>, mode: u32) -> bool needs { std.sys.Fs } {
+    let dir = match try std.path.parent(path) {
+        .Ok(p) => p,
+        .Err(_) => ".",
+    }
+    match try std.sys.Fs.make_dir_all(dir) {
+        .Ok(_) => (),
+        .Err(_) => return false,
+    }
+    let attempt = 0u64
+    while attempt < 1000 {
+        let tmp = std.path.join(dir, ".doc-$attempt")
+        let fd = match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, mode) {
+            .Ok(f) => f,
+            .Err(_) => {
+                attempt += 1
+                continue
+            }
+        }
+        match try std.sys.Fs.write_all(fd, bytes) {
+            .Ok(_) => (),
+            .Err(_) => {
+                let _ = try std.sys.Fs.close(fd)
+                let _ = try std.sys.Fs.remove(tmp)
+                return false
+            }
+        }
+        match try std.sys.Fs.close(fd) {
+            .Ok(_) => (),
+            .Err(_) => return false,
+        }
+        match try std.sys.Fs.rename(tmp, path) {
+            .Ok(_) => return true,
+            .Err(_) => return false,
+        }
+    }
+    false
+}
+
+/// Atomically replace `path` with `content` and re-read it to
+/// verify the bytes. On verification failure it restores the
+/// original bytes (or removes the file when it did not exist
+/// before). Returns false on failure.
+pub fn write_verified(path: str, content: str, original: str, existed: bool) -> bool needs { std.sys.Fs } {
+    let mode = if existed {
+        match try std.sys.Fs.stat(path) {
+            .Ok(stat) => (stat.mode & 511).to_u32(),
+            .Err(_) => 0o644,
+        }
+    } else {
+        0o644
+    }
+    if !atomic_write(path, str_to_bytes(content), mode) {
+        return false
+    }
+    let got = match try std.sys.Fs.read(path) {
+        .Ok(bytes) => bytes,
+        .Err(_) => {
+            if !existed {
+                let _ = try std.sys.Fs.remove(path)
+            } else {
+                let _ = atomic_write(path, str_to_bytes(original), mode)
+            }
+            return false
+        }
+    }
+    if !bytes_equal(got, str_to_bytes(content)) {
+        if !existed {
+            let _ = try std.sys.Fs.remove(path)
+        } else {
+            let _ = atomic_write(path, str_to_bytes(original), mode)
+        }
+        return false
+    }
+    true
+}
+
+// --- Unified diff ----------------------------------------------------------
+
+/// Render a unified diff (3 lines of context) of `old_content`
+/// against `new_content` for display `path`. Returns "" when the
+/// contents are identical.
+pub fn unified_diff(display: str, old_content: str, new_content: str) -> str {
+    let old_lines = split_diff_lines(old_content)
+    let new_lines = split_diff_lines(new_content)
+    if equal_strings(old_lines, new_lines) {
+        return ""
+    }
+    let ops = edit_script(old_lines, new_lines)
+    let mut_out = "--- a/$display\n+++ b/$display\n"
+    for hunk in group_hunks(ops, 3) {
+        mut_out.push("@@ -${hunk.0},${hunk.1} +${hunk.2},${hunk.3} @@\n")
+        for op in hunk.4 {
+            if op.0 == 0 {
+                mut_out.push(" ${op.1}\n")
+            } else if op.0 == 1 {
+                mut_out.push("-${op.1}\n")
+            } else {
+                mut_out.push("+${op.1}\n")
+            }
+        }
+    }
+    mut_out
+}
+
+priv fn split_diff_lines(content: str) -> Vec<str> {
+    if content.is_empty() {
+        return Vec.new()
+    }
+    let parts = content.split("\n")
+    let count = if !parts.is_empty() && parts[parts.len() - 1].is_empty() { parts.len() - 1 } else { parts.len() }
+    let lines: Vec<str> = Vec.new()
+    for i in 0..count {
+        let line = parts[i]
+        if line.ends_with("\r") && line.len() > 0 {
+            lines.push(line[0..line.len() - 1].clone())
+        } else {
+            lines.push(line.clone())
+        }
+    }
+    lines
+}
+
+priv fn equal_strings(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+// Diff op: (kind, text) with kind 0 = equal, 1 = delete, 2 = insert.
+priv fn edit_script(old_lines: Vec<str>, new_lines: Vec<str>) -> Vec<(u64, str)> {
+    let n = old_lines.len()
+    let m = new_lines.len()
+    // dp[i][j] = LCS length of old_lines[i..] and new_lines[j..].
+    let dp: Vec<Vec<u64>> = Vec.new()
+    for _ in 0..n + 1 {
+        let row: Vec<u64> = Vec.new()
+        for _ in 0..m + 1 {
+            row.push(0)
+        }
+        dp.push(row)
+    }
+    let i = n
+    while i > 0 {
+        let j = m
+        while j > 0 {
+            if old_lines[i - 1] == new_lines[j - 1] {
+                dp[i - 1][j - 1] = dp[i][j] + 1
+            } else if dp[i][j - 1] >= dp[i - 1][j] {
+                dp[i - 1][j - 1] = dp[i][j - 1]
+            } else {
+                dp[i - 1][j - 1] = dp[i - 1][j]
+            }
+            j -= 1
+        }
+        i -= 1
+    }
+    let ops: Vec<(u64, str)> = Vec.new()
+    let mut_i = 0u64
+    let mut_j = 0u64
+    while mut_i < n && mut_j < m {
+        if old_lines[mut_i] == new_lines[mut_j] {
+            ops.push((0, old_lines[mut_i].clone()))
+            mut_i += 1
+            mut_j += 1
+        } else if dp[mut_i + 1][mut_j] >= dp[mut_i][mut_j + 1] {
+            ops.push((1, old_lines[mut_i].clone()))
+            mut_i += 1
+        } else {
+            ops.push((2, new_lines[mut_j].clone()))
+            mut_j += 1
+        }
+    }
+    while mut_i < n {
+        ops.push((1, old_lines[mut_i].clone()))
+        mut_i += 1
+    }
+    while mut_j < m {
+        ops.push((2, new_lines[mut_j].clone()))
+        mut_j += 1
+    }
+    ops
+}
+
+// Hunk: (oldStart, oldCount, newStart, newCount, ops).
+priv fn group_hunks(ops: Vec<(u64, str)>, context: u64) -> Vec<(u64, u64, u64, u64, Vec<(u64, str)>)> {
+    let changes: Vec<u64> = Vec.new()
+    for idx in 0..ops.len() {
+        if ops[idx].0 != 0 {
+            changes.push(idx)
+        }
+    }
+    if changes.is_empty() {
+        return Vec.new()
+    }
+    let hunks: Vec<(u64, u64, u64, u64, Vec<(u64, str)>)> = Vec.new()
+    let hunk_start = if changes[0] > context { changes[0] - context } else { 0 }
+    let last_change = changes[0]
+    let hunk_start = hunk_start
+    let last_change = last_change
+    for c in 1..changes.len() {
+        let idx = changes[c]
+        if idx - last_change - 1 > 2 * context {
+            let end = if last_change + context + 1 > ops.len() { ops.len() } else { last_change + context + 1 }
+            hunks.push(make_hunk(ops, hunk_start, end))
+            hunk_start = if idx > context { idx - context } else { 0 }
+        }
+        last_change = idx
+    }
+    let end = if last_change + context + 1 > ops.len() { ops.len() } else { last_change + context + 1 }
+    hunks.push(make_hunk(ops, hunk_start, end))
+    hunks
+}
+
+priv fn make_hunk(ops: Vec<(u64, str)>, start: u64, end: u64) -> (u64, u64, u64, u64, Vec<(u64, str)>) {
+    let old_before = 0u64
+    let new_before = 0u64
+    for k in 0..start {
+        if ops[k].0 == 0 {
+            old_before += 1
+            new_before += 1
+        } else if ops[k].0 == 1 {
+            old_before += 1
+        } else {
+            new_before += 1
+        }
+    }
+    let old_count = 0u64
+    let new_count = 0u64
+    let slice: Vec<(u64, str)> = Vec.new()
+    for k in start..end {
+        slice.push(ops[k].clone())
+        if ops[k].0 == 0 {
+            old_count += 1
+            new_count += 1
+        } else if ops[k].0 == 1 {
+            old_count += 1
+        } else {
+            new_count += 1
+        }
+    }
+    let old_start = if old_count > 0 { old_before + 1 } else { old_before }
+    let new_start = if new_count > 0 { new_before + 1 } else { new_before }
+    (old_start, old_count, new_start, new_count, slice)
+}

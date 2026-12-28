@@ -1,0 +1,262 @@
+/// Tests for the write commands, exercised through
+/// `run_with_cwd` with a real (temporary) filesystem. Reuses
+/// `write_text` and `check_run` from `read_tests.blood`.
+namespace doc
+
+priv const WRITE_BASE: str = "# Alpha\nintro\n## Beta\nbeta body\n### Gamma\ngamma body\n## Delta\ndelta body\n"
+
+priv fn make_writes_fixture(docs: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(docs)?
+    write_text(std.path.join(docs, "note.md"), WRITE_BASE)?
+}
+
+priv fn read_wt(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+test "new" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("doc-writes")?
+        defer std.test.TempDir.close_quiet(move t)
+        let docs = std.path.join(std.test.TempDir.path(t), "docs")
+        make_writes_fixture(docs)?
+        check_run(["new", "fresh", "--title", "Fresh Note", "--tags", "one,two", "--body", "Hello body"], docs, 0, "")?
+        assert read_wt(std.path.join(docs, "fresh.md"))? == "---\ntitle: Fresh Note\ntags:\n  - one\n  - two\n---\n\nHello body\n"
+        check_run(["new", "fresh.md", "--body", "other"], docs, 4, "")?
+        assert read_wt(std.path.join(docs, "fresh.md"))? == "---\ntitle: Fresh Note\ntags:\n  - one\n  - two\n---\n\nHello body\n"
+        std.sys.Stdio.Capture.feed_text("stdin body\n")
+        check_run(["new", "from-stdin", "--title", "T", "--frontmatter", "author: me", "--body-file", "-"], docs, 0, "")?
+        assert read_wt(std.path.join(docs, "from-stdin.md"))? == "---\ntitle: T\nauthor: me\n---\n\nstdin body\n"
+        let body_file = std.path.join(std.test.TempDir.path(t), "body.txt")
+        write_text(body_file, "file body\n")?
+        check_run(["new", "sub/deep", "--body-file", body_file], docs, 0, "")?
+        assert read_wt(std.path.join(std.path.join(docs, "sub"), "deep.md"))? == "file body\n"
+    }
+}
+
+test "new dry run" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("doc-writes")?
+        defer std.test.TempDir.close_quiet(move t)
+        let docs = std.path.join(std.test.TempDir.path(t), "docs")
+        make_writes_fixture(docs)?
+        let code = run_with_cwd(["new", "ghost", "--body", "hi", "--dry-run"], docs)
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert code == 0 && out.contains("+++ b/ghost.md") && out.contains("+hi\n")
+        assert !std.sys.Fs.exists(std.path.join(docs, "ghost.md"))?
+    }
+}
+
+test "section replace append delete" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("doc-writes")?
+        defer std.test.TempDir.close_quiet(move t)
+        let docs = std.path.join(std.test.TempDir.path(t), "docs")
+        make_writes_fixture(docs)?
+        let path = std.path.join(docs, "note.md")
+        check_run(["section", "note", "--heading", "Alpha/Beta", "--mode", "replace", "--body", "new beta"], docs, 0, "")?
+        assert read_wt(path)? == "# Alpha\nintro\n## Beta\nnew beta\n## Delta\ndelta body\n"
+        check_run(["section", "note", "--heading", "Beta", "--mode", "append", "--body", "extra"], docs, 0, "")?
+        assert read_wt(path)? == "# Alpha\nintro\n## Beta\nnew beta\n\nextra\n## Delta\ndelta body\n"
+        check_run(["section", "note", "--heading", "Beta", "--mode", "delete"], docs, 0, "")?
+        assert read_wt(path)? == "# Alpha\nintro\n## Delta\ndelta body\n"
+        check_run(["section", "note", "--heading", "Beta", "--mode", "delete"], docs, 2, "")?
+    }
+}
+
+test "section ambiguous" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("doc-writes")?
+        defer std.test.TempDir.close_quiet(move t)
+        let docs = std.path.join(std.test.TempDir.path(t), "docs")
+        make_writes_fixture(docs)?
+        write_text(std.path.join(docs, "dup.md"), "# A\n## B\none\n# A\n## B\ntwo\n")?
+        check_run(["section", "dup", "--heading", "A/B", "--mode", "delete"], docs, 3, "")?
+    }
+}
+
+test "section add" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("doc-writes")?
+        defer std.test.TempDir.close_quiet(move t)
+        let docs = std.path.join(std.test.TempDir.path(t), "docs")
+        make_writes_fixture(docs)?
+        let path = std.path.join(docs, "note.md")
+        check_run(["section", "add", "note", "--heading", "New Sub", "--parent", "Alpha/Beta", "--body", "sub body"], docs, 0, "")?
+        assert read_wt(path)? == "# Alpha\nintro\n## Beta\nbeta body\n### Gamma\ngamma body\n### New Sub\nsub body\n## Delta\ndelta body\n"
+        check_run(["section", "add", "note", "--heading", "First", "--parent", "Delta", "--position", "after"], docs, 0, "")?
+        assert read_wt(path)?.contains("## Delta\n### First\ndelta body")
+        check_run(["section", "add", "note", "--heading", "Before Delta", "--parent", "Delta", "--position", "before"], docs, 0, "")?
+        assert read_wt(path)?.contains("### Before Delta\n## Delta\n### First")
+        check_run(["section", "add", "note", "--heading", "Tail"], docs, 0, "")?
+        assert read_wt(path)?.ends_with("## Tail\n")
+        check_run(["section", "add", "note", "--heading", "X", "--parent", "Guide/Setup"], docs, 2, "")?
+        check_run(["section", "add", "note", "--heading", "Install", "--parent", "Guide/Setup", "--create-parents"], docs, 0, "")?
+        assert read_wt(path)?.ends_with("# Guide\n## Setup\n### Install\n")
+        let code = run_with_cwd(["outline", "note"], docs)
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert code == 0 && out.contains("Guide")
+        check_run(["get", "note", "--heading", "Guide/Setup/Install"], docs, 0, "### Install\n")?
+    }
+}
+
+test "section dry run" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("doc-writes")?
+        defer std.test.TempDir.close_quiet(move t)
+        let docs = std.path.join(std.test.TempDir.path(t), "docs")
+        make_writes_fixture(docs)?
+        let path = std.path.join(docs, "note.md")
+        let before = read_wt(path)?
+        let code = run_with_cwd(["section", "note", "--heading", "Beta", "--mode", "replace", "--body", "changed", "--dry-run"], docs)
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert code == 0 && out.contains("--- a/note.md") && out.contains("+changed\n")
+        assert read_wt(path)? == before
+        check_run(["section", "note", "--heading", "Gamma", "--mode", "replace", "--body", "gamma body", "--dry-run"], docs, 0, "no changes\n")?
+    }
+}
+
+test "meta write" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("doc-writes")?
+        defer std.test.TempDir.close_quiet(move t)
+        let docs = std.path.join(std.test.TempDir.path(t), "docs")
+        make_writes_fixture(docs)?
+        write_text(std.path.join(docs, "meta.md"), "---\ntitle: Old\ntags:\n  - alpha\ndraft: true\n---\n# Doc\nbody\n")?
+        let path = std.path.join(docs, "meta.md")
+        check_run(["meta", "meta", "--set", "title=New", "--set", "count=42", "--unset", "draft", "--add-tag", "beta"], docs, 0, "")?
+        assert read_wt(path)? == "---\ntitle: New\ntags:\n  - alpha\n  - beta\ncount: 42\n---\n# Doc\nbody\n"
+        check_run(["meta", "meta", "--remove-tag", "alpha", "--add-tag", "beta"], docs, 0, "")?
+        assert read_wt(path)? == "---\ntitle: New\ntags:\n  - beta\ncount: 42\n---\n# Doc\nbody\n"
+        write_text(std.path.join(docs, "plain.md"), "# Plain\ntext\n")?
+        check_run(["meta", "plain", "--set", "title=Plain Note"], docs, 0, "")?
+        assert read_wt(std.path.join(docs, "plain.md"))? == "---\ntitle: Plain Note\n---\n\n# Plain\ntext\n"
+        let code = run_with_cwd(["meta", "meta", "--format", "json"], docs)
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert code == 0 && out.contains("\"title\":\"New\"") && out.contains("\"count\":42")
+    }
+}
+
+test "link add" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("doc-writes")?
+        defer std.test.TempDir.close_quiet(move t)
+        let docs = std.path.join(std.test.TempDir.path(t), "docs")
+        make_writes_fixture(docs)?
+        write_text(std.path.join(docs, "target.md"), "# Target\n")?
+        let path = std.path.join(docs, "note.md")
+        check_run(["link", "add", "note", "--target", "target", "--alias", "Go there", "--heading", "Beta"], docs, 0, "")?
+        assert read_wt(path)?.contains("## Beta\nbeta body\n### Gamma\ngamma body\n[[target|Go there]]\n## Delta")
+        check_run(["link", "add", "note", "--target", "target", "--embed"], docs, 0, "")?
+        assert read_wt(path)?.ends_with("![[target]]\n")
+        let code = run_with_cwd(["link", "add", "note", "--target", "Nowhere"], docs)
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        std.sys.Stdio.Capture.clear_stderr()
+        assert code == 0 && err.contains("warning")
+        assert read_wt(path)?.ends_with("[[Nowhere]]\n")
+        check_run(["link", "add", "note", "--target", "Created Note", "--create-target"], docs, 0, "")?
+        assert read_wt(std.path.join(docs, "Created Note.md"))? == "# Created Note\n"
+        let code2 = run_with_cwd(["links", "note"], docs)
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert code2 == 0 && out.contains("[[target|Go there]]")
+    }
+}
+
+test "link add heading alias block targets" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("doc-writes")?
+        defer std.test.TempDir.close_quiet(move t)
+        let docs = std.path.join(std.test.TempDir.path(t), "docs")
+        make_writes_fixture(docs)?
+        write_text(std.path.join(docs, "Other.md"), "# Other\n## Section\nbody\n")?
+        let path = std.path.join(docs, "note.md")
+        for target in ["Other#Section", "Other#^block1", "Other|Read me"] {
+            let code = run_with_cwd(["link", "add", "note", "--target", target.clone()], docs)
+            let err = std.sys.Stdio.Capture.stderr_text()?
+            std.sys.Stdio.Capture.clear_stderr()
+            assert code == 0 && !err.contains("warning")
+            assert read_wt(path)?.ends_with("[[${target}]]\n")
+        }
+        check_run(["link", "add", "note", "--target", "Other2#Intro", "--create-target"], docs, 0, "")?
+        assert read_wt(std.path.join(docs, "Other2.md"))? == "# Other2\n"
+        assert !std.sys.Fs.exists(std.path.join(docs, "Other2#Intro.md"))?
+    }
+}
+
+test "writes auto create root" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("doc-writes")?
+        defer std.test.TempDir.close_quiet(move t)
+        let base = std.test.TempDir.path(t)
+        let cwd = std.path.join(base, "work")
+        std.sys.Fs.make_dir_all(cwd)?
+        check_run(["new", "auto", "--body", "hi"], cwd, 0, "")?
+        assert read_wt(std.path.join(std.path.join(cwd, "docs"), "auto.md"))? == "hi\n"
+    }
+}
+
+test "after root writes" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("doc-writes")?
+        defer std.test.TempDir.close_quiet(move t)
+        let base = std.test.TempDir.path(t)
+        let primary = std.path.join(base, "docs")
+        let other = std.path.join(base, "other")
+        std.sys.Fs.make_dir_all(primary)?
+        std.sys.Fs.make_dir_all(other)?
+        write_text(std.path.join(primary, "note.md"), "# Alpha\nprimary\n")?
+        write_text(std.path.join(other, "note.md"), "# Alpha\nother\n")?
+        write_text(std.path.join(other, "target.md"), "# Target\n")?
+        let cwd = std.path.join(primary, "sub")
+        std.sys.Fs.make_dir_all(cwd)?
+        check_run(["section", "note", "--heading", "Alpha", "--mode", "append", "--body", "appended", "--root", other.clone()], cwd, 0, "")?
+        assert read_wt(std.path.join(other, "note.md"))? == "# Alpha\nother\n\nappended\n"
+        assert read_wt(std.path.join(primary, "note.md"))? == "# Alpha\nprimary\n"
+        check_run(["section", "add", "note", "--heading", "Added", "--root", other.clone()], cwd, 0, "")?
+        assert read_wt(std.path.join(other, "note.md"))?.contains("## Added")
+        assert read_wt(std.path.join(primary, "note.md"))? == "# Alpha\nprimary\n"
+        check_run(["link", "add", "note", "--target", "target", "--root", other.clone()], cwd, 0, "")?
+        assert read_wt(std.path.join(other, "note.md"))? == "# Alpha\nother\n\nappended\n## Added\n[[target]]\n"
+        assert read_wt(std.path.join(primary, "note.md"))? == "# Alpha\nprimary\n"
+    }
+}
+
+test "link add escaping target" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("doc-writes")?
+        defer std.test.TempDir.close_quiet(move t)
+        let base = std.test.TempDir.path(t)
+        let docs = std.path.join(base, "docs")
+        std.sys.Fs.make_dir_all(docs)?
+        write_text(std.path.join(docs, "note.md"), "# Note\nbody\n")?
+        for target in ["../outside", "sub/../../outside", "/absolute"] {
+            check_run(["link", "add", "note", "--target", target.clone(), "--create-target"], docs, 2, "")?
+            assert read_wt(std.path.join(docs, "note.md"))? == "# Note\nbody\n"
+            assert !std.sys.Fs.exists(std.path.join(base, "outside.md"))?
+            assert !std.sys.Fs.exists(std.path.join(base, "absolute.md"))?
+        }
+    }
+}
+
+test "section edit preserves crlf and no trailing newline" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("doc-writes")?
+        defer std.test.TempDir.close_quiet(move t)
+        let docs = std.path.join(std.test.TempDir.path(t), "docs")
+        std.sys.Fs.make_dir_all(docs)?
+        write_text(std.path.join(docs, "crlf.md"), "# Alpha\r\nintro\r\n## Beta\r\nbeta body\r\n## Delta\r\ndelta body\r\n")?
+        check_run(["section", "crlf", "--heading", "Beta", "--mode", "replace", "--body", "new beta"], docs, 0, "")?
+        assert read_wt(std.path.join(docs, "crlf.md"))? == "# Alpha\r\nintro\r\n## Beta\r\nnew beta\r\n## Delta\r\ndelta body\r\n"
+        write_text(std.path.join(docs, "notrail.md"), "# Alpha\nintro\n## Beta\nbeta body")?
+        check_run(["section", "notrail", "--heading", "Beta", "--mode", "replace", "--body", "replaced"], docs, 0, "")?
+        assert read_wt(std.path.join(docs, "notrail.md"))? == "# Alpha\nintro\n## Beta\nreplaced"
+        write_text(std.path.join(docs, "notrail2.md"), "# Alpha\nintro")?
+        check_run(["section", "add", "notrail2", "--heading", "Tail"], docs, 0, "")?
+        assert read_wt(std.path.join(docs, "notrail2.md"))? == "# Alpha\nintro\n## Tail"
+    }
+}

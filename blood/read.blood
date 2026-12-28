@@ -1,0 +1,678 @@
+/// Read commands (`outline`, `get`, `meta`) and the recursive
+/// `*.md` walk. Reads never create anything.
+namespace doc
+
+priv const OUTLINE_USAGE: str = """
+Usage: doc outline <file> [--format lines|json]
+
+List the headings of <file> (relative to the root, .md optional).
+Lines format: path:line:level:text. JSON is an array of
+{"file","line","level","text"} objects.
+"""
+
+priv const GET_USAGE: str = """
+Usage: doc get <file> [--heading <selector>] [--level N] [--occurrence N]
+                     [--case-sensitive] [--body-only] [--all]
+
+Print the section for --heading (heading line plus body, or body
+only with --body-only), or the whole file with --all. Without
+--heading and without --all this is a usage error.
+"""
+
+priv const META_USAGE: str = """
+Usage: doc meta <file> [--set key=value ...] [--unset key ...]
+                       [--add-tag <tag> ...] [--remove-tag <tag> ...] [--dry-run]
+       doc meta <file> [--format lines|json]
+
+Write flags edit the frontmatter in place, creating it when
+absent. Without write flags, meta prints the frontmatter.
+"""
+
+priv fn print_read_usage(cmd: str) -> () needs { std.sys.Stdio } {
+    if cmd == "outline" {
+        let _ = out_usage(OUTLINE_USAGE)
+    } else if cmd == "get" {
+        let _ = out_usage(GET_USAGE)
+    } else if cmd == "meta" {
+        let _ = out_usage(META_USAGE)
+    } else if cmd == "search" {
+        let _ = out_usage(SEARCH_USAGE)
+    } else if cmd == "links" {
+        let _ = out_usage(LINKS_USAGE)
+    }
+}
+
+priv fn effective_root(pre: str, has_pre: bool, after: str, has_after: bool) -> (str, bool) {
+    if has_after {
+        (after.clone(), true)
+    } else {
+        (pre.clone(), has_pre)
+    }
+}
+
+priv fn single_positional(cmd: str, rest: Vec<str>) -> (str, bool) needs { std.sys.Stdio } {
+    if rest.len() != 1 || rest[0].starts_with("-") {
+        std.sys.Stdio.eprintln("doc $cmd: expected exactly one <file> argument")
+        return ("", false)
+    }
+    (rest[0].clone(), true)
+}
+
+priv fn peel_root(cmd: str, args: Vec<str>) -> (str, bool, Vec<str>, u8) needs { std.sys.Stdio } {
+    let parsed = parse_root_flags(args)
+    if !parsed.ok {
+        std.sys.Stdio.eprintln("doc $cmd: --root requires a value")
+        return ("", false, Vec.new(), EXIT_USAGE)
+    }
+    for arg in parsed.rest {
+        if arg == "-h" || arg == "--help" {
+            print_read_usage(cmd)
+            return ("", false, Vec.new(), 1)
+        }
+    }
+    (parsed.value, parsed.present, parsed.rest, 0)
+}
+
+priv fn ext_of(cleaned: str) -> str {
+    let last_slash = 0u64
+    let found_slash = false
+    for i in 0..cleaned.len() {
+        if cleaned.byte(i) == 47 {
+            last_slash = i
+            found_slash = true
+        }
+    }
+    let from = if found_slash { last_slash + 1 } else { 0 }
+    let dot = 0u64
+    let found_dot = false
+    for i in from..cleaned.len() {
+        if cleaned.byte(i) == 46 {
+            dot = i
+            found_dot = true
+        }
+    }
+    if found_dot {
+        return cleaned[dot..].clone()
+    }
+    ""
+}
+
+priv fn is_md_name(name: str) -> bool {
+    std.text.lower(ext_of(name)) == ".md"
+}
+
+priv fn resolve_file_in_root(cmd: str, root_path: str, file_arg: str) -> (str, str, u8) needs { std.sys.Fs, std.sys.Stdio } {
+    if file_arg.is_empty() || std.path.is_abs(file_arg) {
+        std.sys.Stdio.eprintln("doc $cmd: file argument must be a non-empty path relative to the root")
+        return ("", "", EXIT_USAGE)
+    }
+    let cleaned = std.path.normalize(file_arg)
+    if cleaned == "." || cleaned == ".." || cleaned.starts_with("../") {
+        std.sys.Stdio.eprintln("doc $cmd: file argument \"$file_arg\" escapes the root")
+        return ("", "", EXIT_USAGE)
+    }
+    let ext = ext_of(cleaned)
+    let display = if ext.is_empty() {
+        "$cleaned.md"
+    } else if !is_md_name(cleaned) {
+        std.sys.Stdio.eprintln("doc $cmd: file argument \"$file_arg\" must end in .md")
+        return ("", "", EXIT_USAGE)
+    } else {
+        cleaned
+    }
+    let full = std.path.join(root_path, display)
+    match try std.sys.Fs.stat(full) {
+        .Ok(stat) => {
+            if stat.kind is .Dir {
+                std.sys.Stdio.eprintln("doc $cmd: $display is a directory")
+                ("", "", EXIT_USAGE)
+            } else {
+                (display, full, EXIT_OK)
+            }
+        },
+        .Err(_) => {
+            std.sys.Stdio.eprintln("doc $cmd: file not found: $display")
+            ("", "", EXIT_USAGE)
+        },
+    }
+}
+
+priv fn zero_document() -> doc.markdown.Document {
+    doc.markdown.Document {
+        source: "",
+        lines: Vec.new(),
+        terminators: Vec.new(),
+        frontmatter: .None,
+        headings: Vec.new(),
+    }
+}
+
+priv fn resolve_and_load(cmd: str, cwd: str, pre_root: str, has_pre: bool, after_root: str, has_after: bool, file_arg: str) -> (doc.markdown.Document, str, str, u8) needs { std.sys.Fs, std.sys.Stdio } {
+    let pair = effective_root(pre_root, has_pre, after_root, has_after)
+    let resolved = doc.root.resolve_read_root(cwd, pair.0, pair.1)
+    if resolved.1 != EXIT_OK {
+        return (zero_document(), "", "", resolved.1)
+    }
+    let file = resolve_file_in_root(cmd, resolved.0, file_arg)
+    if file.2 != EXIT_OK {
+        return (zero_document(), "", "", file.2)
+    }
+    let raw = try {
+        std.sys.Fs.read_text(file.1)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("doc $cmd: cannot read $file.0")
+            return (zero_document(), "", "", EXIT_USAGE)
+        }
+    }
+    (doc.markdown.parse(raw), file.0, raw, EXIT_OK)
+}
+
+priv fn parse_format_flag(args: Vec<str>) -> (str, Vec<str>, bool) {
+    let format = "lines"
+    let rest: Vec<str> = Vec.new()
+    let i = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--format" {
+            if i + 1 >= args.len() {
+                return ("", Vec.new(), false)
+            }
+            format = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if arg.starts_with("--format=") {
+            format = arg[9..].clone()
+            i += 1
+            continue
+        }
+        rest.push(arg.clone())
+        i += 1
+    }
+    if format != "lines" && format != "json" {
+        return ("", Vec.new(), false)
+    }
+    (format, rest, true)
+}
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn parse_u64_flag(args: Vec<str>, name: str, min: u64, max: u64) -> (u64, bool, Vec<str>, bool) {
+    let value = 0u64
+    let present = false
+    let rest: Vec<str> = Vec.new()
+    let plain = "--$name"
+    let prefix = "--$name="
+    let i = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == plain {
+            if i + 1 >= args.len() {
+                return (0, false, Vec.new(), false)
+            }
+            match parse_u64_opt(args[i + 1]) {
+                .Some(n) => {
+                    if n < min || (max != 0 && n > max) {
+                        return (0, false, Vec.new(), false)
+                    }
+                    value = n
+                    present = true
+                    i += 2
+                    continue
+                },
+                .None => return (0, false, Vec.new(), false),
+            }
+        }
+        if arg.starts_with(prefix) {
+            let raw = arg[prefix.len()..].clone()
+            match parse_u64_opt(raw) {
+                .Some(n) => {
+                    if n < min || (max != 0 && n > max) {
+                        return (0, false, Vec.new(), false)
+                    }
+                    value = n
+                    present = true
+                    i += 1
+                    continue
+                },
+                .None => return (0, false, Vec.new(), false),
+            }
+        }
+        rest.push(arg.clone())
+        i += 1
+    }
+    (value, present, rest, true)
+}
+
+priv fn parse_bool_flag(args: Vec<str>, name: str) -> (bool, Vec<str>, bool) {
+    let value = false
+    let rest: Vec<str> = Vec.new()
+    let plain = "--$name"
+    let prefix = "--$name="
+    for arg in args {
+        if arg == plain {
+            value = true
+        } else if arg.starts_with(prefix) {
+            let raw = arg[prefix.len()..].clone()
+            if raw == "true" {
+                value = true
+            } else if raw == "false" {
+                value = false
+            } else {
+                return (false, Vec.new(), false)
+            }
+        } else {
+            rest.push(arg.clone())
+        }
+    }
+    (value, rest, true)
+}
+
+priv fn extract_string_flag(args: Vec<str>, name: str) -> (str, bool, Vec<str>, bool) {
+    let value = ""
+    let present = false
+    let rest: Vec<str> = Vec.new()
+    let plain = "--$name"
+    let prefix = "--$name="
+    let i = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == plain {
+            if i + 1 >= args.len() || args[i + 1].is_empty() {
+                return ("", false, Vec.new(), false)
+            }
+            value = args[i + 1].clone()
+            present = true
+            i += 2
+            continue
+        }
+        if arg.starts_with(prefix) {
+            let raw = arg[prefix.len()..].clone()
+            if raw.is_empty() {
+                return ("", false, Vec.new(), false)
+            }
+            value = raw
+            present = true
+            i += 1
+            continue
+        }
+        rest.push(arg.clone())
+        i += 1
+    }
+    (value, present, rest, true)
+}
+
+@derive(std.Json)
+pub struct OutlineEntry {
+    pub file: str,
+    pub line: u64,
+    pub level: u64,
+    pub text: str,
+}
+
+priv fn run_outline(args: Vec<str>, pre_root: str, has_pre: bool, cwd: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let peeled = peel_root("outline", args)
+    if peeled.3 == 1 {
+        return EXIT_OK
+    }
+    if peeled.3 != 0 {
+        return peeled.3
+    }
+    let parsed = parse_format_flag(peeled.2)
+    if !parsed.2 {
+        std.sys.Stdio.eprintln("doc outline: --format must be lines or json")
+        return EXIT_USAGE
+    }
+    let file = single_positional("outline", parsed.1)
+    if !file.1 {
+        return EXIT_USAGE
+    }
+    let loaded = resolve_and_load("outline", cwd, pre_root, has_pre, peeled.0, peeled.1, file.0)
+    if loaded.3 != EXIT_OK {
+        return loaded.3
+    }
+    if parsed.0 == "json" {
+        let entries: Vec<OutlineEntry> = Vec.new()
+        for h in loaded.0.headings {
+            entries.push(OutlineEntry { file: loaded.1.clone(), line: h.line, level: h.level, text: h.text.clone() })
+        }
+        let text = std.json.encode(entries)
+        out("${text}\n")
+        return EXIT_OK
+    }
+    for h in loaded.0.headings {
+        out("${loaded.1}:${h.line}:${h.level}:${h.text}\n")
+    }
+    EXIT_OK
+}
+
+priv fn selector_detail(err: doc.markdown.SelectorError) -> str {
+    match err {
+        .NotFound { detail } => detail.clone(),
+        .Invalid { detail } => detail.clone(),
+        .Ambiguous { .. } => "heading selector is ambiguous",
+    }
+}
+
+priv fn ambiguous_message(err: doc.markdown.SelectorError) -> str {
+    match err {
+        .Ambiguous { selector, matches } => {
+            let parts: Vec<str> = Vec.new()
+            for h in matches {
+                parts.push("line ${h.line}: ${h.text}")
+            }
+            let out = "heading selector is ambiguous: \"${selector}\" has ${matches.len()} matches: "
+            out.push(std.text.join(parts, "; "))
+            out
+        },
+        _ => selector_detail(err),
+    }
+}
+
+priv fn run_get(args: Vec<str>, pre_root: str, has_pre: bool, cwd: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let peeled = peel_root("get", args)
+    if peeled.3 == 1 {
+        return EXIT_OK
+    }
+    if peeled.3 != 0 {
+        return peeled.3
+    }
+    let heading_pair = extract_string_flag(peeled.2, "heading")
+    if !heading_pair.3 {
+        std.sys.Stdio.eprintln("doc get: --heading requires a non-empty value")
+        return EXIT_USAGE
+    }
+    let level_pair = parse_u64_flag(heading_pair.2, "level", 1, 6)
+    if !level_pair.3 {
+        std.sys.Stdio.eprintln("doc get: --level must be an integer 1-6")
+        return EXIT_USAGE
+    }
+    let occurrence_pair = parse_u64_flag(level_pair.2, "occurrence", 1, 0)
+    if !occurrence_pair.3 {
+        std.sys.Stdio.eprintln("doc get: --occurrence must be a positive integer")
+        return EXIT_USAGE
+    }
+    let case_pair = parse_bool_flag(occurrence_pair.2, "case-sensitive")
+    if !case_pair.2 {
+        std.sys.Stdio.eprintln("doc get: --case-sensitive takes true or false")
+        return EXIT_USAGE
+    }
+    let body_pair = parse_bool_flag(case_pair.1, "body-only")
+    if !body_pair.2 {
+        std.sys.Stdio.eprintln("doc get: --body-only takes true or false")
+        return EXIT_USAGE
+    }
+    let all_pair = parse_bool_flag(body_pair.1, "all")
+    if !all_pair.2 {
+        std.sys.Stdio.eprintln("doc get: --all takes true or false")
+        return EXIT_USAGE
+    }
+    if all_pair.1.len() != 1 || all_pair.1[0].starts_with("-") {
+        std.sys.Stdio.eprintln("doc get: expected exactly one <file> argument")
+        return EXIT_USAGE
+    }
+    if !heading_pair.1 && !all_pair.0 {
+        std.sys.Stdio.eprintln("doc get: --heading or --all is required")
+        return EXIT_USAGE
+    }
+    if body_pair.0 && !heading_pair.1 {
+        std.sys.Stdio.eprintln("doc get: --body-only requires --heading")
+        return EXIT_USAGE
+    }
+    let loaded = resolve_and_load("get", cwd, pre_root, has_pre, peeled.0, peeled.1, all_pair.1[0].clone())
+    if loaded.3 != EXIT_OK {
+        return loaded.3
+    }
+    if heading_pair.1 {
+        let opts = doc.markdown.SelectorOptions {
+            level: level_pair.0,
+            occurrence: occurrence_pair.0,
+            case_sensitive: case_pair.0,
+        }
+        match doc.markdown.document_find_section(loaded.0, heading_pair.0, opts) {
+            .Ok(section) => {
+                if body_pair.0 {
+                    let body = doc.markdown.section_body_lines(section, loaded.0)
+                    if !body.is_empty() {
+                        let text = std.text.join(body, "\n")
+                        out("${text}\n")
+                    }
+                } else {
+                    out("${doc.markdown.section_text(section, loaded.0)}\n")
+                }
+                EXIT_OK
+            },
+            .Err(err) => {
+                if err is .Ambiguous { .. } {
+                    std.sys.Stdio.eprintln("doc get: ${ambiguous_message(err)}")
+                    EXIT_AMBIGUOUS
+                } else {
+                    std.sys.Stdio.eprintln("doc get: ${selector_detail(err)}")
+                    EXIT_USAGE
+                }
+            },
+        }
+    } else {
+        out(loaded.2)
+        EXIT_OK
+    }
+}
+
+priv fn push_hex_digit(mut out: str, n: u64) {
+    if n < 10 {
+        out.push_byte((48 + n.to_u8()) & 127)
+    } else {
+        out.push_byte((87 + n.to_u8()) & 127)
+    }
+}
+
+priv fn json_escape(s: str) -> str {
+    let out = "\""
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34 {
+            out.push("\\\"")
+        } else if b == 92 {
+            out.push("\\\\")
+        } else if b == 10 {
+            out.push("\\n")
+        } else if b == 13 {
+            out.push("\\r")
+        } else if b == 9 {
+            out.push("\\t")
+        } else if b < 32 {
+            out.push("\\u00")
+            push_hex_digit(mut out, (b / 16).to_u64())
+            push_hex_digit(mut out, (b % 16).to_u64())
+        } else if b < 128 {
+            out.push_byte(b)
+        } else {
+            // Copy one whole multi-byte UTF-8 scalar verbatim.
+            let j = i + 1
+            while j < s.len() && s.byte(j) >= 128 {
+                j += 1
+            }
+            out.push(s[i..j].clone())
+            i = j
+            continue
+        }
+        i += 1
+    }
+    out.push("\"")
+    out
+}
+
+priv fn push_fm_value(mut out: str, value: doc.markdown.FmValue) {
+    match value {
+        .Str(s) => out.push(json_escape(s)),
+        .Bool(b) => out.push(if b { "true" } else { "false" }),
+        .Int(n) => out.push_i64(n),
+        .Float(f) => std.text.push_f64_shortest(mut out, f),
+        .Null => out.push("null"),
+        .List(items) => {
+            out.push("[")
+            let first = true
+            for item in items {
+                if !first {
+                    out.push(",")
+                }
+                first = false
+                push_fm_value(mut out, item)
+            }
+            out.push("]")
+        },
+    }
+}
+
+priv fn meta_json(entries: Vec<doc.markdown.FmEntry>) -> str {
+    // Keys are emitted sorted instead of preserving file order.
+    let sorted: Vec<doc.markdown.FmEntry> = Vec.new()
+    let taken: Vec<u64> = Vec.new()
+    for _ in 0..entries.len() {
+        let best: u64 = 0
+        let first_pick = true
+        for i in 0..entries.len() {
+            let used = false
+            for j in taken {
+                if j == i {
+                    used = true
+                }
+            }
+            if used {
+                continue
+            }
+            if first_pick || entries[i].key < entries[best].key {
+                best = i
+                first_pick = false
+            }
+        }
+        sorted.push(entries[best].clone())
+        taken.push(best)
+    }
+    let out = "{"
+    let first = true
+    for entry in sorted {
+        if !first {
+            out.push(",")
+        }
+        first = false
+        out.push(json_escape(entry.key))
+        out.push(":")
+        push_fm_value(mut out, entry.value)
+    }
+    out.push("}")
+    out
+}
+
+priv fn run_meta(args: Vec<str>, pre_root: str, has_pre: bool, cwd: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let peeled = peel_root("meta", args)
+    if peeled.3 == 1 {
+        return EXIT_OK
+    }
+    if peeled.3 != 0 {
+        return peeled.3
+    }
+    let parsed = parse_format_flag(peeled.2)
+    if !parsed.2 {
+        std.sys.Stdio.eprintln("doc meta: --format must be lines or json")
+        return EXIT_USAGE
+    }
+    let file = single_positional("meta", parsed.1)
+    if !file.1 {
+        return EXIT_USAGE
+    }
+    let loaded = resolve_and_load("meta", cwd, pre_root, has_pre, peeled.0, peeled.1, file.0)
+    if loaded.3 != EXIT_OK {
+        return loaded.3
+    }
+    let fm = match loaded.0.frontmatter {
+        .Some(value) => value,
+        .None => {
+            std.sys.Stdio.eprintln("doc meta: file has no frontmatter")
+            return EXIT_USAGE
+        },
+    }
+    if parsed.0 == "json" {
+        match doc.markdown.frontmatter_values(fm) {
+            .Ok(entries) => {
+                out("${meta_json(entries)}\n")
+                EXIT_OK
+            },
+            .Err(err) => {
+                match err {
+                    .Bad { detail } => std.sys.Stdio.eprintln("doc meta: $detail"),
+                }
+                EXIT_USAGE
+            },
+        }
+    } else {
+        out("${fm.raw}\n")
+        EXIT_OK
+    }
+}
+
+// --- Walk ---------------------------------------------------------------
+
+priv fn walk_dir(dir: str, prefix: str) -> Result<Vec<str>, std.sys.IoError> needs { std.sys.Fs } {
+    let entries = match try std.sys.Fs.list(dir) {
+        .Ok(listed) => listed,
+        .Err(err) => return .Err(err),
+    }
+    entries.sort_by { a, b => {
+        if a.name < b.name {
+            .Less
+        } else if a.name > b.name {
+            .Greater
+        } else {
+            .Equal
+        }
+    } }
+    let found: Vec<str> = Vec.new()
+    for entry in entries {
+        let name = entry.name.clone()
+        let full = std.path.join(dir, name)
+        let rel = if prefix.is_empty() { name.clone() } else { std.path.join(prefix, name) }
+        if entry.kind is .Dir {
+            if name.starts_with(".") {
+                continue
+            }
+            match walk_dir(full, rel) {
+                .Ok(subs) => {
+                    for sub in subs {
+                        found.push(sub.clone())
+                    }
+                }
+                .Err(err) => return .Err(err),
+            }
+        } else if entry.kind is .Symlink {
+            continue
+        } else if entry.kind is .File {
+            if is_md_name(name) {
+                found.push(rel)
+            }
+        }
+    }
+    .Ok(found)
+}
+
+/// Root-relative (slash) paths of every `*.md` file under `root`
+/// (extension case-insensitive) in deterministic lexicographic
+/// order. Hidden directories are skipped and symlinks are never
+/// followed or listed.
+priv fn walk_markdown_files(root: str) -> Result<Vec<str>, std.sys.IoError> needs { std.sys.Fs } {
+    let found = match walk_dir(root, "") {
+        .Ok(listed) => listed,
+        .Err(err) => return .Err(err),
+    }
+    found.sort()
+    .Ok(found)
+}

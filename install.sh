@@ -4,8 +4,10 @@
 # Usage:
 #   ./install.sh [--claude] [--skill-dir <dir>]
 #
-# The binary is built with Go and installed to
-# ${DOC_INSTALL_DIR:-$HOME/.local/bin}/doc. The agent skill
+# The binary is built with Blood and installed to
+# ${DOC_INSTALL_DIR:-$HOME/.local/bin}/doc, together with
+# the helper scripts scripts/doc-{check,update,uninstall}.sh.
+# The agent skill
 # (skills/doc/SKILL.md) is installed to exactly one location:
 # $HOME/.agents/skills/doc/ by default, or
 # $HOME/.claude/skills/doc/ with --claude. --skill-dir (or the
@@ -73,14 +75,20 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-if ! command -v go >/dev/null 2>&1; then
-    echo "install.sh: go is not installed (required to build doc)" >&2
+if ! command -v blood >/dev/null 2>&1; then
+    echo "install.sh: blood is not installed (required to build doc)" >&2
     exit 1
 fi
 if [ ! -f "$SKILL_SOURCE" ]; then
     echo "install.sh: skill source not found: $SKILL_SOURCE" >&2
     exit 1
 fi
+for helper in doc-check.sh doc-update.sh doc-uninstall.sh; do
+    if [ ! -f "$SCRIPT_DIR/scripts/$helper" ]; then
+        echo "install.sh: helper script not found: $SCRIPT_DIR/scripts/$helper" >&2
+        exit 1
+    fi
+done
 
 # Resolve the single skill destination.
 if [ -z "$SKILL_DIR" ] && [ -n "${DOC_SKILL_DIR:-}" ]; then
@@ -95,16 +103,32 @@ if [ -z "$SKILL_DIR" ]; then
 fi
 
 # Build to a temporary file, then install atomically.
+# Regenerate blood/version.blood from blood/package.blood first
+# so a stale generated file is never baked into the binary.
+(cd "$SCRIPT_DIR" && ./scripts/gen-version.sh)
 mkdir -p "$INSTALL_DIR"
 TMP_BIN="$(mktemp)"
 trap 'rm -f "$TMP_BIN"' EXIT
-(cd "$SCRIPT_DIR" && go build -o "$TMP_BIN" ./cmd/doc)
+# Fetch pinned dependencies (no-op when already cached) so a
+# fresh Blood cache can still build; a fetch failure is not
+# fatal here because the build may work from a warm cache.
+(cd "$SCRIPT_DIR/blood" && blood pkg fetch) || true
+(cd "$SCRIPT_DIR/blood" && blood build -o "$TMP_BIN")
 mv "$TMP_BIN" "$INSTALL_DIR/doc"
 chmod +x "$INSTALL_DIR/doc"
 trap - EXIT
+
+# Install the helper scripts alongside the binary (the
+# binary locates them next to itself) and make them
+# executable.
+for helper in doc-check.sh doc-update.sh doc-uninstall.sh; do
+    cp -f "$SCRIPT_DIR/scripts/$helper" "$INSTALL_DIR/$helper"
+    chmod +x "$INSTALL_DIR/$helper"
+done
 
 mkdir -p "$SKILL_DIR"
 cp -f "$SKILL_SOURCE" "$SKILL_DIR/SKILL.md"
 
 echo "Installed doc to $INSTALL_DIR/doc"
+echo "Installed doc helper scripts to $INSTALL_DIR"
 echo "Installed doc skill to $SKILL_DIR/SKILL.md"

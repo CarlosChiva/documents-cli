@@ -1,0 +1,224 @@
+/// Tests for docs-root resolution in `doc.root`.
+namespace doc.root
+
+priv fn make_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(path)?
+}
+
+priv fn write_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, b"x")?
+}
+
+priv fn is_no_docs(err: RootError) -> bool {
+    match err {
+        .NoDocs => true,
+        _ => false,
+    }
+}
+
+priv fn is_root_not_exist(err: RootError) -> bool {
+    match err {
+        .RootNotExist { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn is_root_not_dir(err: RootError) -> bool {
+    match err {
+        .RootNotDir { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn read_ok(cwd: str, explicit: str) -> Option<str> needs { std.sys.Fs } {
+    match resolve_read(cwd, explicit) {
+        .Ok(value) => .Some(value),
+        .Err(_) => .None,
+    }
+}
+
+priv fn read_err(cwd: str, explicit: str) -> Option<RootError> needs { std.sys.Fs } {
+    match resolve_read(cwd, explicit) {
+        .Ok(_) => .None,
+        .Err(err) => .Some(err),
+    }
+}
+
+test "explicit root read and create" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("doc-root")?
+        defer std.test.TempDir.close_quiet(move t)
+        let base = std.test.TempDir.path(t)
+        let explicit = std.path.join(base, "custom-docs")
+
+        match read_err(base, explicit) {
+            .Some(err) => assert is_root_not_exist(err),
+            .None => assert false,
+        }
+        assert resolve_create(base, explicit) == explicit
+        assert !std.sys.Fs.exists(explicit)?
+
+        make_dir(explicit)?
+        assert read_ok(base, explicit) == .Some(explicit.clone())
+        assert read_ok(base, "custom-docs") == .Some(explicit.clone())
+
+        let file = std.path.join(base, "a-file")
+        write_file(file)?
+        match read_err(base, file) {
+            .Some(err) => assert is_root_not_dir(err),
+            .None => assert false,
+        }
+    }
+}
+
+test "docs in ancestor, nearest wins" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("doc-root")?
+        defer std.test.TempDir.close_quiet(move t)
+        let repo = std.test.TempDir.path(t)
+        let docs = std.path.join(repo, "docs")
+        make_dir(docs)?
+        let cwd = std.path.join(repo, "a/b")
+        make_dir(cwd)?
+        assert read_ok(cwd, "") == .Some(docs.clone())
+
+        let near = std.path.join(repo, "a/docs")
+        make_dir(near)?
+        assert read_ok(cwd, "") == .Some(near.clone())
+    }
+}
+
+test "cwd inside docs" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("doc-root")?
+        defer std.test.TempDir.close_quiet(move t)
+        let repo = std.test.TempDir.path(t)
+        let docs = std.path.join(repo, "docs")
+        let sub = std.path.join(docs, "sub")
+        make_dir(sub)?
+        assert read_ok(docs, "") == .Some(docs.clone())
+        assert read_ok(sub, "") == .Some(docs.clone())
+        assert resolve_create(docs, "") == docs
+        assert resolve_create(sub, "") == docs
+
+        make_dir(std.path.join(docs, "docs"))?
+        assert read_ok(docs, "") == .Some(docs.clone())
+    }
+}
+
+test "fallback git" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("doc-root")?
+        defer std.test.TempDir.close_quiet(move t)
+        let repo = std.test.TempDir.path(t)
+        make_dir(std.path.join(repo, ".git"))?
+        let cwd = std.path.join(repo, "sub/deep")
+        make_dir(cwd)?
+        assert resolve_create(cwd, "") == std.path.join(repo, "docs")
+        assert !std.sys.Fs.exists(std.path.join(repo, "docs"))?
+
+        match read_err(cwd, "") {
+            .Some(err) => assert is_no_docs(err),
+            .None => assert false,
+        }
+        assert !std.sys.Fs.exists(std.path.join(repo, "docs"))?
+        assert !std.sys.Fs.exists(std.path.join(cwd, "docs"))?
+    }
+}
+
+test "fallback git file" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("doc-root")?
+        defer std.test.TempDir.close_quiet(move t)
+        let repo = std.test.TempDir.path(t)
+        write_file(std.path.join(repo, ".git"))?
+        let cwd = std.path.join(repo, "sub")
+        make_dir(cwd)?
+        assert resolve_create(cwd, "") == std.path.join(repo, "docs")
+    }
+}
+
+test "fallback cwd" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("doc-root")?
+        defer std.test.TempDir.close_quiet(move t)
+        let base = std.test.TempDir.path(t)
+        let cwd = std.path.join(base, "work")
+        make_dir(cwd)?
+        assert resolve_create(cwd, "") == std.path.join(cwd, "docs")
+        match read_err(cwd, "") {
+            .Some(err) => assert is_no_docs(err),
+            .None => assert false,
+        }
+        assert !std.sys.Fs.exists(std.path.join(cwd, "docs"))?
+    }
+}
+
+test "docs as file is not docs" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("doc-root")?
+        defer std.test.TempDir.close_quiet(move t)
+        let base = std.test.TempDir.path(t)
+        write_file(std.path.join(base, "docs"))?
+        let cwd = std.path.join(base, "sub")
+        make_dir(cwd)?
+        match read_err(cwd, "") {
+            .Some(err) => assert is_no_docs(err),
+            .None => assert false,
+        }
+    }
+}
+
+test "resolve dispatch" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("doc-root")?
+        defer std.test.TempDir.close_quiet(move t)
+        let base = std.test.TempDir.path(t)
+        let docs = std.path.join(base, "docs")
+        make_dir(docs)?
+        match resolve(base, "", false) {
+            .Ok(value) => assert value == docs,
+            .Err(_) => assert false,
+        }
+        match resolve(base, "", true) {
+            .Ok(value) => assert value == docs,
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "read without docs exit 2 no create" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("doc-cli")?
+        defer std.test.TempDir.close_quiet(move t)
+        let base = std.test.TempDir.path(t)
+        make_dir(std.path.join(base, ".git"))?
+        let cwd = std.path.join(base, "sub")
+        make_dir(cwd)?
+        let pair = resolve_read_root(cwd, "", false)
+        assert pair.1 == 2
+        assert pair.0 == ""
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("doc init")
+        assert !std.sys.Fs.exists(std.path.join(base, "docs"))?
+
+        let missing = std.path.join(base, "missing")
+        let pair2 = resolve_read_root(cwd, missing, true)
+        assert pair2.1 == 2
+        assert !std.sys.Fs.exists(missing)?
+    }
+}
+
+test "read resolution reuses docs" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("doc-cli")?
+        defer std.test.TempDir.close_quiet(move t)
+        let repo = std.test.TempDir.path(t)
+        let docs = std.path.join(repo, "docs")
+        make_dir(docs)?
+        let cwd = std.path.join(repo, "sub")
+        make_dir(cwd)?
+        let pair = resolve_read_root(cwd, "", false)
+        assert pair.1 == 0
+        assert pair.0 == docs
+    }
+}

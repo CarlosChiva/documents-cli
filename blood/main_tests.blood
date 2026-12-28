@@ -1,0 +1,166 @@
+/// Tests for the T1 surface: help/version, unknown commands,
+/// `init`, and read resolution.
+namespace doc
+
+priv fn make_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(path)?
+}
+
+priv fn write_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, b"x")?
+}
+
+test "help and version" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("doc-cli")?
+        defer std.test.TempDir.close_quiet(move t)
+        let cwd = std.test.TempDir.path(t)
+        assert run_with_cwd(["help"], cwd) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Usage:")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_with_cwd(["-h"], cwd) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Usage:")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_with_cwd(["--help"], cwd) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Usage:")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_with_cwd(["help", "init"], cwd) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Usage:")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_with_cwd(["--version"], cwd) == 0
+        let v = doc.version.VERSION
+        assert std.sys.Stdio.Capture.stdout_text()? == "doc $v\n"
+    }
+}
+
+test "no args and unknown" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("doc-cli")?
+        defer std.test.TempDir.close_quiet(move t)
+        let cwd = std.test.TempDir.path(t)
+        assert run_with_cwd([], cwd) == 2
+        assert run_with_cwd(["bogus"], cwd) == 2
+        assert run_with_cwd(["--bogus"], cwd) == 2
+        assert run_with_cwd(["outline", "x"], cwd) == 2
+    }
+}
+
+test "init creates docs idempotently" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("doc-cli")?
+        defer std.test.TempDir.close_quiet(move t)
+        let cwd = std.test.TempDir.path(t)
+        for _ in 0..2 {
+            assert run_with_cwd(["init"], cwd) == 0
+        }
+        let docs = std.path.join(cwd, "docs")
+        assert std.sys.Fs.exists(docs)?
+        match try std.sys.Fs.stat(docs) {
+            .Ok(stat) => assert stat.kind is .Dir,
+            .Err(_) => assert false,
+        }
+        assert std.sys.Fs.list(docs)?.len() == 0
+    }
+}
+
+test "init fallback git" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("doc-cli")?
+        defer std.test.TempDir.close_quiet(move t)
+        let repo = std.test.TempDir.path(t)
+        make_dir(std.path.join(repo, ".git"))?
+        let cwd = std.path.join(repo, "sub")
+        make_dir(cwd)?
+        assert run_with_cwd(["init"], cwd) == 0
+        assert std.sys.Fs.exists(std.path.join(repo, "docs"))?
+        assert !std.sys.Fs.exists(std.path.join(cwd, "docs"))?
+    }
+}
+
+test "init reuses existing ancestor docs" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("doc-cli")?
+        defer std.test.TempDir.close_quiet(move t)
+        let repo = std.test.TempDir.path(t)
+        make_dir(std.path.join(repo, "docs"))?
+        let cwd = std.path.join(repo, "sub")
+        make_dir(cwd)?
+        assert run_with_cwd(["init"], cwd) == 0
+        assert !std.sys.Fs.exists(std.path.join(cwd, "docs"))?
+    }
+}
+
+test "init inside docs does not nest" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("doc-cli")?
+        defer std.test.TempDir.close_quiet(move t)
+        let repo = std.test.TempDir.path(t)
+        let docs = std.path.join(repo, "docs")
+        make_dir(docs)?
+        assert run_with_cwd(["init"], docs) == 0
+        assert !std.sys.Fs.exists(std.path.join(docs, "docs"))?
+    }
+}
+
+test "init root before and after" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("doc-cli")?
+        defer std.test.TempDir.close_quiet(move t)
+        let cwd = std.test.TempDir.path(t)
+        let explicit = std.path.join(cwd, "explicit")
+        assert run_with_cwd(["--root", explicit.clone(), "init"], cwd) == 0
+        assert std.sys.Fs.exists(explicit)?
+        assert !std.sys.Fs.exists(std.path.join(cwd, "docs"))?
+    }
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("doc-cli")?
+        defer std.test.TempDir.close_quiet(move t)
+        let cwd = std.test.TempDir.path(t)
+        let explicit = std.path.join(cwd, "explicit")
+        assert run_with_cwd(["init", "--root", explicit.clone()], cwd) == 0
+        assert std.sys.Fs.exists(explicit)?
+    }
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("doc-cli")?
+        defer std.test.TempDir.close_quiet(move t)
+        let cwd = std.test.TempDir.path(t)
+        let first = std.path.join(cwd, "first")
+        let second = std.path.join(cwd, "second")
+        assert run_with_cwd(["--root", first.clone(), "init", "--root", second.clone()], cwd) == 0
+        assert std.sys.Fs.exists(second)?
+        assert !std.sys.Fs.exists(first)?
+    }
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("doc-cli")?
+        defer std.test.TempDir.close_quiet(move t)
+        let cwd = std.test.TempDir.path(t)
+        let explicit = std.path.join(cwd, "explicit")
+        assert run_with_cwd(["init", "--root=${explicit}"], cwd) == 0
+        assert std.sys.Fs.exists(explicit)?
+    }
+}
+
+test "init bad args" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("doc-cli")?
+        defer std.test.TempDir.close_quiet(move t)
+        let cwd = std.test.TempDir.path(t)
+        assert run_with_cwd(["init", "--root"], cwd) == 2
+        assert run_with_cwd(["--root"], cwd) == 2
+        assert run_with_cwd(["init", "--bogus"], cwd) == 2
+        assert run_with_cwd(["init", "extra"], cwd) == 2
+        assert run_with_cwd(["init", "--root="], cwd) == 2
+    }
+}
+
+test "init root is file" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("doc-cli")?
+        defer std.test.TempDir.close_quiet(move t)
+        let cwd = std.test.TempDir.path(t)
+        let file = std.path.join(cwd, "a-file")
+        write_file(file)?
+        assert run_with_cwd(["init", "--root", file], cwd) == 4
+    }
+}
+

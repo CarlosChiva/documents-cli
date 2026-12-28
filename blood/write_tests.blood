@@ -1,0 +1,46 @@
+/// Tests for unified diffs and the safe file replacement
+/// in `doc.write`.
+namespace doc.write
+
+test "unified diff" {
+    let diff = unified_diff("note.md", "one\ntwo\nthree\nfour\nfive\nsix\nseven\n", "one\ntwo\nTHREE\nfour\nfive\nsix\nseven\n")
+    assert diff.starts_with("--- a/note.md\n+++ b/note.md\n")
+    assert diff.contains("@@ -1,6 +1,6 @@")
+    assert diff.contains("-three\n+THREE\n")
+    let far = unified_diff("n.md", "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\nl13\n", "CHANGED1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\nCHANGED13\n")
+    assert std.text.count(far, "@@ -") == 2
+    assert unified_diff("n.md", "same\n", "same\n") == ""
+    let inserted = unified_diff("new.md", "", "# Title\nbody\n")
+    assert inserted.contains("+# Title\n+body\n")
+}
+
+test "write verified" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("doc-write")?
+        defer std.test.TempDir.close_quiet(move t)
+        let path = std.path.join(std.path.join(std.test.TempDir.path(t), "sub"), "note.md")
+        assert write_verified(path, "hello\n", "", false)
+        match try std.sys.Fs.stat(path) {
+            .Ok(s) => assert s.mode == 0o100644,
+            .Err(_) => assert false,
+        }
+        // An existing 0600 file keeps its permissions.
+        let path600 = std.path.join(std.path.parent(path)?, "note600.md")
+        let fd600 = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path600), .CreateNew, 0o600)?
+        match try std.sys.Fs.write_all(fd600, [120]) {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        let _ = try std.sys.Fs.close(fd600)
+        assert write_verified(path600, "changed\n", "x", true)
+        match try std.sys.Fs.stat(path600) {
+            .Ok(s) => assert s.mode == 0o100600,
+            .Err(_) => assert false,
+        }
+        assert std.sys.Fs.read_text(path600)? == "changed\n"
+        let entries = std.sys.Fs.list(std.path.parent(path)?)?
+        for e in entries {
+            assert !e.name.starts_with(".doc-")
+        }
+    }
+}

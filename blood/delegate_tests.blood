@@ -1,0 +1,81 @@
+/// Delegation of `check`/`update`/`uninstall` to helper
+/// scripts. `run_script_in` is exercised against fake
+/// scripts in a TempDir; `--root` rejection and help go
+/// through `run_with_cwd` (no script needed for those).
+namespace doc
+
+test "delegate propagates child exit" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("doc-delegate")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = std.test.TempDir.path(t)
+        std.sys.write_text(std.path.join(dir, "doc-check.sh"), "exit 3\n")?
+        assert run_script_in(dir, "doc-check.sh", Vec.new()) == 3
+        std.sys.write_text(std.path.join(dir, "doc-update.sh"), "exit 0\n")?
+        assert run_script_in(dir, "doc-update.sh", ["--check"]) == 0
+    }
+}
+
+test "delegate missing script" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("doc-delegate")?
+        defer std.test.TempDir.close_quiet(move t)
+        assert run_script_in(std.test.TempDir.path(t), "doc-check.sh", Vec.new()) == 1
+    }
+}
+
+test "delegate signal exit" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("doc-delegate")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = std.test.TempDir.path(t)
+        std.sys.write_text(std.path.join(dir, "doc-uninstall.sh"), "kill -TERM $$$$\n")?
+        assert run_script_in(dir, "doc-uninstall.sh", Vec.new()) == 1
+    }
+}
+
+test "script dir from self path" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        // A bare file name has no parent directory: never
+        // fall back to the working directory.
+        match script_dir_for("doc") {
+            .Ok(_) => assert false,
+            .Err(_) => assert true,
+        }
+        match script_dir_for("/opt/bin/doc") {
+            .Ok(dir) => assert dir == "/opt/bin",
+            .Err(_) => assert false,
+        }
+        match script_dir_for("") {
+            .Ok(_) => assert false,
+            .Err(_) => assert true,
+        }
+    }
+}
+
+test "delegated commands reject root" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("doc-delegate")?
+        defer std.test.TempDir.close_quiet(move t)
+        let cwd = std.test.TempDir.path(t)
+        assert run_with_cwd(["check", "--root", "docs"], cwd) == 2
+        assert run_with_cwd(["--root", "docs", "update"], cwd) == 2
+        assert run_with_cwd(["uninstall", "--root=docs"], cwd) == 2
+    }
+}
+
+test "delegated help" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("doc-delegate")?
+        defer std.test.TempDir.close_quiet(move t)
+        let cwd = std.test.TempDir.path(t)
+        let code = run_with_cwd(["help", "check"], cwd)
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert code == 0 && out.contains("Usage: doc check")
+        let code2 = run_with_cwd(["update", "--help"], cwd)
+        let out2 = std.sys.Stdio.Capture.stdout_text()?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert code2 == 0 && out2.contains("Usage: doc update")
+    }
+}

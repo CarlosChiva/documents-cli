@@ -14,8 +14,8 @@ unrelated content.
 ## Root resolution
 
 Every docs command resolves the docs root in this order
-(`check` and `update` are machine commands that take no
-`--root`):
+(`check`, `update` and `uninstall` are machine commands that
+take no `--root`):
 
 1. `--root <dir>` — wins. Accepted before or after the subcommand
    (`doc --root docs outline x` and `doc outline x --root docs`
@@ -62,8 +62,8 @@ doc get <file> --heading <A/B/C> --body-only      # without the heading line
     section; files without the heading are skipped silently.
   - `--max N` (default `20`; `0` = unlimited), `--context N`
     (default `0`; context lines only around `body` hits),
-    `--case-sensitive`, `--regex` (Go regexp; otherwise the
-    query is a literal substring).
+    `--case-sensitive`, `--regex` (regular expression; otherwise
+    the query is a literal substring).
 - `doc get <file> --heading <selector>` prints only the heading
   line plus its section body, exactly as stored. Add
   `--level N`, `--occurrence N` (1-based) and `--case-sensitive`
@@ -179,6 +179,27 @@ its SHA-256 against `checksums.txt`, and installs it to
 `${DOC_INSTALL_DIR:-$HOME/.local/bin}/doc`; `doc update --check`
 only reports, like `doc check`. These are machine commands:
 they take no `--root` and do not need a `docs/` directory.
+
+## Uninstalling `doc`
+
+To remove `doc` itself, no checkout needed:
+
+```sh
+doc uninstall
+```
+
+It removes only the binary from
+`${DOC_INSTALL_DIR:-$HOME/.local/bin}/doc` and only `SKILL.md`
+from both `$HOME/.agents/skills/doc/` and
+`$HOME/.claude/skills/doc/` (a skill directory is removed only
+if it is then empty). `--skill-dir <dir>` (or `DOC_SKILL_DIR`;
+the flag wins) removes the skill from that one location
+instead. It is idempotent: exit `0` on success or when there
+is nothing to remove, `2` on usage errors, and `4` when the
+home or install directory cannot be resolved or a removal
+fails. Like `check` and `update`, it is a machine command:
+no `--root`, no `docs/` needed, and user `docs/`, the
+repository, and other skills are never touched.
 
 ## Exit codes
 

@@ -1,0 +1,1271 @@
+/// Pure Markdown parsing for `doc`: frontmatter, ATX headings,
+/// sections, heading selectors, wiki links and tags. No IO here;
+/// file reading belongs to the CLI layer.
+namespace doc.markdown
+
+/// A single ATX heading.
+@derive(std.Eq)
+pub struct Heading {
+    pub line: u64,
+    pub level: u64,
+    pub text: str,
+    pub raw: str,
+}
+
+/// A YAML frontmatter block, present only when line 1 is `---`
+/// and a later line is also `---`.
+@derive(std.Eq)
+pub struct Frontmatter {
+    pub start_line: u64,
+    pub end_line: u64,
+    pub lines: Vec<str>,
+    pub content: str,
+    pub raw: str,
+}
+
+/// A parsed Markdown file.
+@derive(std.Eq)
+pub struct Document {
+    pub source: str,
+    pub lines: Vec<str>,
+    pub terminators: Vec<str>,
+    pub frontmatter: Option<Frontmatter>,
+    pub headings: Vec<Heading>,
+}
+
+/// A frontmatter scalar, or a list of scalars. `Null` covers
+/// empty values, `null`/`~` and bare `-` list items.
+@derive(std.Eq)
+pub enum FmValue {
+    Str(str),
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    List(Vec<FmValue>),
+    Null,
+}
+
+/// One `key: value` frontmatter entry, in document order.
+@derive(std.Eq)
+pub struct FmEntry {
+    pub key: str,
+    pub value: FmValue,
+}
+
+/// Why frontmatter parsing failed.
+@derive(std.Eq)
+pub enum FmError {
+    Bad { detail: str },
+}
+
+/// A parsed `[[...]]` or `![[...]]` reference on one line.
+@derive(std.Eq)
+pub struct Link {
+    pub raw: str = "",
+    pub kind: str = "",
+    pub target: str = "",
+    pub heading: str = "",
+    pub block: str = "",
+    pub alias: str = "",
+    pub line: u64 = 0,
+}
+
+/// One tag occurrence: a name without the leading `#`.
+@derive(std.Eq)
+pub struct Tag {
+    pub name: str,
+    pub line: u64,
+}
+
+/// The range of lines belonging to a heading.
+@derive(std.Eq)
+pub struct Section {
+    pub heading: Heading,
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Controls heading selector resolution.
+@derive(Copy)
+pub struct SelectorOptions {
+    pub level: u64 = 0,
+    pub occurrence: u64 = 0,
+    pub case_sensitive: bool = false,
+}
+
+/// Why a heading selector failed to resolve.
+@derive(std.Eq)
+pub enum SelectorError {
+    NotFound { detail: str },
+    Ambiguous { selector: str, matches: Vec<Heading> },
+    Invalid { detail: str },
+}
+
+priv fn slice_str(s: str, from: u64, to: u64) -> str {
+    s[from..to].clone()
+}
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12
+}
+
+priv fn is_space_tab(b: u8) -> bool {
+    b == 32 || b == 9
+}
+
+priv fn trim_ws(s: str) -> str {
+    let start = 0u64
+    while start < s.len() && is_ws_byte(s.byte(start)) {
+        start += 1
+    }
+    let end = s.len()
+    while end > start && is_ws_byte(s.byte(end - 1)) {
+        end -= 1
+    }
+    slice_str(s, start, end)
+}
+
+priv fn trim_space_tab(s: str) -> str {
+    let start = 0u64
+    while start < s.len() && is_space_tab(s.byte(start)) {
+        start += 1
+    }
+    let end = s.len()
+    while end > start && is_space_tab(s.byte(end - 1)) {
+        end -= 1
+    }
+    slice_str(s, start, end)
+}
+
+priv fn trim_left_space_tab(s: str) -> str {
+    let start = 0u64
+    while start < s.len() && is_space_tab(s.byte(start)) {
+        start += 1
+    }
+    slice_str(s, start, s.len())
+}
+
+priv fn trim_right_space_tab(s: str) -> str {
+    let end = s.len()
+    while end > 0 && is_space_tab(s.byte(end - 1)) {
+        end -= 1
+    }
+    slice_str(s, 0, end)
+}
+
+priv fn first_index(s: str, needle: str) -> Option<u64> {
+    match try s.find(needle) {
+        .Ok(index) => .Some(index),
+        .Err(_) => .None,
+    }
+}
+
+priv fn count_needle(s: str, needle: str) -> u64 {
+    std.text.count(s, needle)
+}
+
+priv fn has_digit(s: str) -> bool {
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 48 && b <= 57 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn eq_fold(a: str, b: str) -> bool {
+    std.text.lower(a) == std.text.lower(b)
+}
+
+priv fn parse_i64_opt(s: str) -> Option<i64> {
+    try {
+        .Some(std.num.parse_i64(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn parse_f64_opt(s: str) -> Option<f64> {
+    try {
+        .Some(std.num.parse_f64(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// 0-based index of the first line after the frontmatter block,
+/// or 0 when there is none.
+pub fn document_body_start(d: Document) -> u64 {
+    match d.frontmatter {
+        .Some(fm) => fm.end_line,
+        .None => 0,
+    }
+}
+
+/// Split `content` on `\n`, returning line texts without
+/// terminators and each line's terminator (`\r\n`, `\n`, or `""`
+/// for a final unterminated line). A trailing newline does not
+/// produce a phantom empty line.
+priv fn split_lines_and_terminators(content: str) -> (Vec<str>, Vec<str>) {
+    let lines: Vec<str> = Vec.new()
+    let terminators: Vec<str> = Vec.new()
+    if content.is_empty() {
+        return (lines, terminators)
+    }
+    let start = 0u64
+    let i = 0u64
+    while i < content.len() {
+        if content.byte(i) == 10 {
+            let end = i
+            if end > start && content.byte(end - 1) == 13 {
+                lines.push(slice_str(content, start, end - 1))
+                terminators.push("\r\n")
+            } else {
+                lines.push(slice_str(content, start, end))
+                terminators.push("\n")
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < content.len() {
+        let end = content.len()
+        if content.byte(end - 1) == 13 {
+            lines.push(slice_str(content, start, end - 1))
+        } else {
+            lines.push(slice_str(content, start, end))
+        }
+        terminators.push("")
+    }
+    (lines, terminators)
+}
+
+priv fn split_lines(content: str) -> Vec<str> {
+    split_lines_and_terminators(content).0
+}
+
+priv fn parse_frontmatter(lines: Vec<str>) -> Option<Frontmatter> {
+    if lines.is_empty() || trim_ws(lines[0]) != "---" {
+        return .None
+    }
+    for i in 1..lines.len() {
+        if trim_ws(lines[i]) == "---" {
+            let inner = lines.slice(1, i)
+            return .Some(Frontmatter {
+                start_line: 1,
+                end_line: i + 1,
+                lines: inner,
+                content: std.text.join(inner, "\n"),
+                raw: std.text.join(lines.slice(0, i + 1), "\n"),
+            })
+        }
+    }
+    .None
+}
+
+/// Parse `content` into a `Document`. An unclosed frontmatter
+/// block is not frontmatter: the whole file is body.
+pub fn parse(content: str) -> Document {
+    let pair = split_lines_and_terminators(content)
+    let lines = pair.0
+    let fm = parse_frontmatter(lines)
+    let start = match fm {
+        .Some(value) => value.end_line,
+        .None => 0,
+    }
+    Document {
+        source: content.clone(),
+        lines,
+        terminators: pair.1,
+        frontmatter: fm,
+        headings: parse_headings(lines, start),
+    }
+}
+
+priv fn fence_marker(line: str) -> Option<(u8, u64)> {
+    let i = 0u64
+    while i < line.len() && i < 3 && is_space_tab(line.byte(i)) {
+        i += 1
+    }
+    if i >= line.len() {
+        return .None
+    }
+    let ch = line.byte(i)
+    if ch != 96 && ch != 126 {
+        return .None
+    }
+    let n = 0u64
+    while i + n < line.len() && line.byte(i + n) == ch {
+        n += 1
+    }
+    if n < 3 {
+        return .None
+    }
+    .Some((ch, n))
+}
+
+priv fn is_closing_fence(line: str, fence_char: u8, fence_len: u64) -> bool {
+    let i = 0u64
+    while i < line.len() && i < 3 && is_space_tab(line.byte(i)) {
+        i += 1
+    }
+    let n = 0u64
+    while i + n < line.len() && line.byte(i + n) == fence_char {
+        n += 1
+    }
+    if n < fence_len {
+        return false
+    }
+    trim_space_tab(slice_str(line, i + n, line.len())).is_empty()
+}
+
+priv fn strip_closing_hashes(text: str) -> str {
+    let t = trim_right_space_tab(text)
+    let n = 0u64
+    while n < t.len() && t.byte(t.len() - 1 - n) == 35 {
+        n += 1
+    }
+    if n == 0 {
+        return t
+    }
+    if t.len() - n == 0 || is_space_tab(t.byte(t.len() - n - 1)) {
+        return trim_right_space_tab(slice_str(t, 0, t.len() - n))
+    }
+    t
+}
+
+priv fn parse_atx_heading(line: str, line_no: u64) -> Option<Heading> {
+    let i = 0u64
+    while i < line.len() && i < 3 && is_space_tab(line.byte(i)) {
+        i += 1
+    }
+    let start = i
+    while i < line.len() && line.byte(i) == 35 {
+        i += 1
+    }
+    let level = i - start
+    if level < 1 || level > 6 {
+        return .None
+    }
+    if i < line.len() && !is_space_tab(line.byte(i)) {
+        return .None
+    }
+    .Some(Heading {
+        line: line_no,
+        level,
+        text: strip_closing_hashes(trim_space_tab(slice_str(line, i, line.len()))),
+        raw: line.clone(),
+    })
+}
+
+priv fn parse_headings(lines: Vec<str>, start: u64) -> Vec<Heading> {
+    let headings: Vec<Heading> = Vec.new()
+    let in_fence = false
+    let fence_char = 0u8
+    let fence_len = 0u64
+    let in_comment = false
+    for i in start..lines.len() {
+        let line = lines[i]
+        if in_fence {
+            if is_closing_fence(line, fence_char, fence_len) {
+                in_fence = false
+            }
+            continue
+        }
+        if in_comment {
+            if count_needle(line, "%%") % 2 == 1 {
+                in_comment = false
+            }
+            continue
+        }
+        match fence_marker(line) {
+            .Some((ch, n)) => {
+                in_fence = true
+                fence_char = ch
+                fence_len = n
+                continue
+            },
+            .None => (),
+        }
+        if trim_left_space_tab(line).starts_with("%%") {
+            if count_needle(line, "%%") % 2 == 1 {
+                in_comment = true
+            }
+            continue
+        }
+        match parse_atx_heading(line, i + 1) {
+            .Some(h) => headings.push(h),
+            .None => (),
+        }
+        if count_needle(line, "%%") % 2 == 1 {
+            in_comment = true
+        }
+    }
+    headings
+}
+
+/// Classify `lines[start:]` as inside a fenced code block
+/// (including fence delimiters) or inside a `%%` comment
+/// (including lines that open a comment). Lines before `start`
+/// are false.
+pub fn masks(lines: Vec<str>, start: u64) -> (Vec<bool>, Vec<bool>) {
+    let fence: Vec<bool> = Vec.new()
+    let comment: Vec<bool> = Vec.new()
+    for _ in 0..lines.len() {
+        fence.push(false)
+        comment.push(false)
+    }
+    let in_fence = false
+    let fence_char = 0u8
+    let fence_len = 0u64
+    let in_comment = false
+    for i in start..lines.len() {
+        let line = lines[i]
+        if in_fence {
+            fence[i] = true
+            if is_closing_fence(line, fence_char, fence_len) {
+                in_fence = false
+            }
+            continue
+        }
+        if in_comment {
+            comment[i] = true
+            if count_needle(line, "%%") % 2 == 1 {
+                in_comment = false
+            }
+            continue
+        }
+        match fence_marker(line) {
+            .Some((ch, n)) => {
+                fence[i] = true
+                in_fence = true
+                fence_char = ch
+                fence_len = n
+                continue
+            },
+            .None => (),
+        }
+        if trim_left_space_tab(line).starts_with("%%") {
+            comment[i] = true
+            if count_needle(line, "%%") % 2 == 1 {
+                in_comment = true
+            }
+            continue
+        }
+        if count_needle(line, "%%") % 2 == 1 {
+            in_comment = true
+        }
+    }
+    (fence, comment)
+}
+
+// --- Frontmatter values -------------------------------------------------
+
+priv fn fm_bad(detail: str) -> FmError {
+    .Bad { detail: detail.clone() }
+}
+
+priv fn insert_entry(mut entries: Vec<FmEntry>, key: str, value: FmValue) -> Vec<FmEntry> {
+    for j in 0..entries.len() {
+        if entries[j].key == key {
+            let out: Vec<FmEntry> = Vec.new()
+            for k in 0..entries.len() {
+                if k == j {
+                    out.push(FmEntry { key: key.clone(), value: value.clone() })
+                } else {
+                    out.push(entries[k].clone())
+                }
+            }
+            return out
+        }
+    }
+    entries.push(FmEntry { key: key.clone(), value: value.clone() })
+    entries.clone()
+}
+
+priv fn parse_block_list(lines: Vec<str>, from: u64) -> Result<(Option<Vec<FmValue>>, u64), FmError> {
+    let items: Vec<FmValue> = Vec.new()
+    let j = from
+    while j < lines.len() {
+        let trimmed = trim_ws(lines[j])
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            j += 1
+            continue
+        }
+        if trimmed != "-" && !trimmed.starts_with("- ") && !trimmed.starts_with("-\t") {
+            break
+        }
+        let item_str = trim_ws(slice_str(trimmed, 1, trimmed.len()))
+        if item_str.is_empty() {
+            items.push(.Null)
+        } else {
+            items.push(parse_frontmatter_value(item_str)?)
+        }
+        j += 1
+    }
+    if items.is_empty() {
+        .Ok((.None, from))
+    } else {
+        .Ok((.Some(items), j))
+    }
+}
+
+/// Parse frontmatter lines (between the `---` delimiters) into
+/// entries, preserving order and arbitrary keys. Duplicate keys
+/// keep the last value, in the first position.
+priv fn parse_frontmatter_values(lines: Vec<str>) -> Result<Vec<FmEntry>, FmError> {
+    parse_frontmatter_values_from(lines, Vec.new(), 0)
+}
+
+priv fn parse_frontmatter_values_from(lines: Vec<str>, entries: Vec<FmEntry>, start: u64) -> Result<Vec<FmEntry>, FmError> {
+    let mut_entries = entries.clone()
+    let i = start
+    while i < lines.len() {
+        let line = lines[i]
+        let trimmed = trim_ws(line)
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            i += 1
+            continue
+        }
+        if !line.is_empty() && is_space_tab(line.byte(0)) {
+            return .Err(fm_bad("unexpected indented line: $line"))
+        }
+        let idx = match first_index(line, ":") {
+            .Some(value) => value,
+            .None => return .Err(fm_bad("malformed frontmatter line: $line")),
+        }
+        if idx == 0 || (idx + 1 < line.len() && !is_space_tab(line.byte(idx + 1))) {
+            return .Err(fm_bad("malformed frontmatter line: $line"))
+        }
+        let key = trim_ws(slice_str(line, 0, idx))
+        if key.is_empty() {
+            return .Err(fm_bad("malformed frontmatter line: $line"))
+        }
+        let value_str = trim_ws(slice_str(line, idx + 1, line.len()))
+        if !value_str.is_empty() {
+            mut_entries = insert_entry(mut mut_entries, key, parse_frontmatter_value(value_str)?)
+            i += 1
+            continue
+        }
+        let pair = parse_block_list(lines, i + 1)?
+        match pair.0 {
+            .Some(items) => mut_entries = insert_entry(mut mut_entries, key, .List(items)),
+            .None => mut_entries = insert_entry(mut mut_entries, key, .Null),
+        }
+        i = pair.1
+    }
+    .Ok(mut_entries.clone())
+}
+
+priv fn bytes_to_str(bytes: std.bytes.Bytes) -> Result<str, FmError> {
+    match try bytes.to_str() {
+        .Ok(s) => .Ok(s),
+        .Err(_) => .Err(fm_bad("invalid utf-8 in flow list")),
+    }
+}
+
+priv fn split_flow_list(inner: str) -> Result<Vec<str>, FmError> {
+    let parts: Vec<str> = Vec.new()
+    let current = std.bytes.Bytes.new()
+    let quote = 0u8
+    let i = 0u64
+    while i < inner.len() {
+        let c = inner.byte(i)
+        if quote != 0 {
+            current.push_byte(c)
+            if c == quote {
+                if quote == 39 && i + 1 < inner.len() && inner.byte(i + 1) == 39 {
+                    current.push_byte(39)
+                    i += 1
+                } else {
+                    quote = 0
+                }
+            }
+            i += 1
+            continue
+        }
+        if c == 39 || c == 34 {
+            quote = c
+            current.push_byte(c)
+        } else if c == 44 {
+            parts.push(bytes_to_str(current)?)
+            current.clear()
+        } else {
+            current.push_byte(c)
+        }
+        i += 1
+    }
+    if quote != 0 {
+        return .Err(fm_bad("unterminated quote in flow list: $inner"))
+    }
+    parts.push(bytes_to_str(current)?)
+    .Ok(parts)
+}
+
+priv fn hex_value(b: u8) -> Option<u32> {
+    if b >= 48 && b <= 57 {
+        .Some((b - 48).to_u32())
+    } else if b >= 97 && b <= 102 {
+        .Some((b - 87).to_u32())
+    } else if b >= 65 && b <= 70 {
+        .Some((b - 55).to_u32())
+    } else {
+        .None
+    }
+}
+
+priv fn parse_hex(s: str, start: u64, count: u64) -> Option<u32> {
+    let value = 0u32
+    for k in 0..count {
+        if start + k >= s.len() {
+            return .None
+        }
+        match hex_value(s.byte(start + k)) {
+            .Some(digit) => value = value * 16 + digit,
+            .None => return .None,
+        }
+    }
+    .Some(value)
+}
+
+priv fn unquote_double(s: str) -> Result<str, FmError> {
+    let out = std.bytes.Bytes.new()
+    let i = 1u64
+    while i + 1 < s.len() {
+        let c = s.byte(i)
+        if c != 92 {
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        if i + 1 >= s.len() {
+            return .Err(fm_bad("invalid quoted string: $s"))
+        }
+        let next = s.byte(i + 1)
+        match next {
+            110 => out.push_byte(10),
+            116 => out.push_byte(9),
+            114 => out.push_byte(13),
+            97 => out.push_byte(7),
+            98 => out.push_byte(8),
+            102 => out.push_byte(12),
+            118 => out.push_byte(11),
+            92 => out.push_byte(92),
+            39 => out.push_byte(39),
+            34 => out.push_byte(34),
+            48 => out.push_byte(0),
+            120 => {
+                match parse_hex(s, i + 2, 2) {
+                    .Some(value) => out.push_byte(value.to_u8()),
+                    .None => return .Err(fm_bad("invalid quoted string: $s")),
+                }
+                i += 2
+            },
+            117 => {
+                match parse_hex(s, i + 2, 4) {
+                    .Some(value) => out.push_scalar(value),
+                    .None => return .Err(fm_bad("invalid quoted string: $s")),
+                }
+                i += 4
+            },
+            85 => {
+                match parse_hex(s, i + 2, 8) {
+                    .Some(value) => out.push_scalar(value),
+                    .None => return .Err(fm_bad("invalid quoted string: $s")),
+                }
+                i += 8
+            },
+            _ => return .Err(fm_bad("invalid quoted string: $s")),
+        }
+        i += 2
+    }
+    bytes_to_str(out)
+}
+
+priv fn parse_frontmatter_value(value: str) -> Result<FmValue, FmError> {
+    let trimmed = trim_ws(value)
+    if trimmed.starts_with("[") {
+        if !trimmed.ends_with("]") {
+            return .Err(fm_bad("unbalanced flow list: $trimmed"))
+        }
+        let inner = trim_ws(slice_str(trimmed, 1, trimmed.len() - 1))
+        if inner.is_empty() {
+            return .Ok(.List(Vec.new()))
+        }
+        let parts = split_flow_list(inner)?
+        let items: Vec<FmValue> = Vec.new()
+        for part in parts {
+            items.push(parse_scalar(part)?)
+        }
+        return .Ok(.List(items))
+    }
+    if trimmed.starts_with("{") {
+        return .Err(fm_bad("nested mappings are not supported: $trimmed"))
+    }
+    parse_scalar(trimmed)
+}
+
+pub fn parse_frontmatter_scalar(raw: str) -> Result<FmValue, FmError> {
+    parse_frontmatter_value(trim_ws(raw))
+}
+
+priv fn parse_scalar(raw: str) -> Result<FmValue, FmError> {
+    let s = trim_ws(raw)
+    if s.is_empty() {
+        return .Ok(.Null)
+    }
+    let first = s.byte(0)
+    if first == 39 || first == 34 {
+        if s.len() < 2 || s.byte(s.len() - 1) != first {
+            return .Err(fm_bad("unterminated quoted string: $s"))
+        }
+    }
+    if s.len() >= 2 && s.byte(0) == 39 && s.byte(s.len() - 1) == 39 {
+        return .Ok(.Str(slice_str(s, 1, s.len() - 1).replace("''", "'")))
+    }
+    if s.len() >= 2 && s.byte(0) == 34 && s.byte(s.len() - 1) == 34 {
+        return .Ok(.Str(unquote_double(s)?))
+    }
+    let trimmed = s
+    match first_index(trimmed, " #") {
+        .Some(index) => {
+            let cut = trim_ws(slice_str(trimmed, 0, index))
+            if cut.is_empty() {
+                return .Ok(.Null)
+            }
+        },
+        .None => (),
+    }
+    let cut_s = match first_index(trimmed, " #") {
+        .Some(index) => trim_ws(slice_str(trimmed, 0, index)),
+        .None => trimmed,
+    }
+    let lowered = std.text.lower(cut_s)
+    if lowered == "true" {
+        return .Ok(.Bool(true))
+    }
+    if lowered == "false" {
+        return .Ok(.Bool(false))
+    }
+    if lowered == "null" || lowered == "~" {
+        return .Ok(.Null)
+    }
+    match parse_i64_opt(cut_s) {
+        .Some(n) => return .Ok(.Int(n)),
+        .None => (),
+    }
+    if lowered == "inf" || lowered == "+inf" || lowered == "-inf" || lowered == "nan" {
+        return .Ok(.Str(cut_s))
+    }
+    match parse_f64_opt(cut_s) {
+        .Some(f) => {
+            if has_digit(cut_s) {
+                return .Ok(.Float(f))
+            }
+        },
+        .None => (),
+    }
+    .Ok(.Str(cut_s))
+}
+
+pub fn frontmatter_values(fm: Frontmatter) -> Result<Vec<FmEntry>, FmError> {
+    parse_frontmatter_values(fm.lines)
+}
+
+// --- Sections --------------------------------------------------------------
+
+priv fn section_start_line(s: Section) -> u64 {
+    s.start + 1
+}
+
+priv fn section_end_line(s: Section) -> u64 {
+    s.end
+}
+
+priv fn section_lines(s: Section, d: Document) -> Vec<str> {
+    if s.start >= s.end || s.end > d.lines.len() {
+        return Vec.new()
+    }
+    d.lines.slice(s.start, s.end)
+}
+
+pub fn section_text(s: Section, d: Document) -> str {
+    std.text.join(section_lines(s, d), "\n")
+}
+
+pub fn section_body_lines(s: Section, d: Document) -> Vec<str> {
+    let lines = section_lines(s, d)
+    if lines.is_empty() {
+        return Vec.new()
+    }
+    lines.slice(1, lines.len())
+}
+
+priv fn section_body(s: Section, d: Document) -> str {
+    std.text.join(section_body_lines(s, d), "\n")
+}
+
+priv fn document_section_at(d: Document, idx: u64) -> Option<Section> {
+    if idx >= d.headings.len() {
+        return .None
+    }
+    let h = d.headings[idx]
+    let end = d.lines.len()
+    let j = idx + 1
+    while j < d.headings.len() {
+        if d.headings[j].level <= h.level {
+            end = d.headings[j].line - 1
+            break
+        }
+        j += 1
+    }
+    .Some(Section { heading: h.clone(), start: h.line - 1, end })
+}
+
+priv fn document_section(d: Document, h: Heading) -> Section {
+    for i in 0..d.headings.len() {
+        if d.headings[i].line == h.line {
+            match document_section_at(d, i) {
+                .Some(s) => return s,
+                .None => break,
+            }
+        }
+    }
+    Section {
+        heading: Heading { line: 0, level: 0, text: "", raw: "" },
+        start: 0,
+        end: 0,
+    }
+}
+
+// --- Heading selectors ------------------------------------------------------
+
+priv fn parse_selector(selector: str, opts: SelectorOptions) -> Result<Vec<str>, SelectorError> {
+    if opts.level > 6 {
+        return .Err(.Invalid { detail: "invalid heading selector: --level ${opts.level} out of range 1-6" })
+    }
+    if trim_ws(selector).is_empty() {
+        return .Err(.Invalid { detail: "invalid heading selector: empty selector" })
+    }
+    let segments: Vec<str> = Vec.new()
+    for part in selector.split("/") {
+        let segment = trim_ws(part)
+        if segment.is_empty() {
+            return .Err(.Invalid { detail: "invalid heading selector: \"${selector}\" has an empty segment" })
+        }
+        segments.push(segment)
+    }
+    .Ok(segments)
+}
+
+priv fn heading_chain(d: Document, idx: u64) -> Vec<Heading> {
+    let indices = loop (i: u64 = idx, indices: Vec<u64> = Vec.new()) {
+        indices.push(i)
+        let parent = 0u64
+        let found = false
+        let j = i
+        while j > 0 {
+            let prev = j - 1
+            if d.headings[prev].level < d.headings[i].level {
+                parent = prev
+                found = true
+                break
+            }
+            j = prev
+        }
+        if !found {
+            break indices
+        }
+        continue(parent, indices.clone())
+    }
+    let chain: Vec<Heading> = Vec.new()
+    let k = indices.len()
+    while k > 0 {
+        chain.push(d.headings[indices[k - 1]].clone())
+        k -= 1
+    }
+    chain
+}
+
+priv fn match_chain(chain: Vec<Heading>, segments: Vec<str>, case_sensitive: bool) -> bool {
+    if chain.len() < segments.len() {
+        return false
+    }
+    let tail_start = chain.len() - segments.len()
+    for k in 0..segments.len() {
+        let text = chain[tail_start + k].text
+        if case_sensitive {
+            if text != segments[k] {
+                return false
+            }
+        } else if !eq_fold(text, segments[k]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn document_find_heading(d: Document, selector: str, opts: SelectorOptions) -> Result<Heading, SelectorError> {
+    let segments = parse_selector(selector, opts)?
+    let matches: Vec<Heading> = Vec.new()
+    for i in 0..d.headings.len() {
+        if opts.level != 0 && d.headings[i].level != opts.level {
+            continue
+        }
+        if match_chain(heading_chain(d, i), segments, opts.case_sensitive) {
+            matches.push(d.headings[i].clone())
+        }
+    }
+    if matches.is_empty() {
+        return .Err(.NotFound { detail: "heading not found: \"${selector}\"" })
+    }
+    if opts.occurrence != 0 {
+        if opts.occurrence > matches.len() {
+            return .Err(.NotFound { detail: "heading not found: \"${selector}\" occurrence ${opts.occurrence} (only ${matches.len()} match(es))" })
+        }
+        return .Ok(matches[opts.occurrence - 1].clone())
+    }
+    if matches.len() > 1 {
+        return .Err(.Ambiguous { selector: selector.clone(), matches })
+    }
+    .Ok(matches[0].clone())
+}
+
+priv fn document_resolve(d: Document, selector: str, opts: SelectorOptions) -> Result<Heading, SelectorError> {
+    document_find_heading(d, selector, opts)
+}
+
+pub fn document_find_section(d: Document, selector: str, opts: SelectorOptions) -> Result<Section, SelectorError> {
+    let h = document_find_heading(d, selector, opts)?
+    .Ok(document_section(d, h))
+}
+
+// --- Links ---------------------------------------------------------------
+
+priv fn parse_link_at(line: str, start: u64, embed: bool) -> Option<(Link, u64)> {
+    let open = if embed { start + 1 } else { start }
+    let rest_start = open + 2
+    let end = match try line.find_from("]]", rest_start) {
+        .Ok(index) => index,
+        .Err(_) => return .None,
+    }
+    let inner = slice_str(line, rest_start, end)
+    let mut_inner = inner
+    let alias = ""
+    match first_index(mut_inner, "|") {
+        .Some(index) => {
+            alias = trim_ws(slice_str(mut_inner, index + 1, mut_inner.len()))
+            mut_inner = slice_str(mut_inner, 0, index)
+        },
+        .None => (),
+    }
+    let target = ""
+    let heading = ""
+    let block = ""
+    match first_index(mut_inner, "#") {
+        .Some(index) => {
+            target = trim_ws(slice_str(mut_inner, 0, index))
+            let suffix = trim_ws(slice_str(mut_inner, index + 1, mut_inner.len()))
+            if suffix.starts_with("^") {
+                block = trim_ws(slice_str(suffix, 1, suffix.len()))
+            } else {
+                heading = suffix
+            }
+        },
+        .None => target = trim_ws(mut_inner),
+    }
+    .Some((
+        Link {
+            raw: slice_str(line, start, end + 2),
+            kind: if embed { "embed" } else { "link" },
+            target,
+            heading,
+            block,
+            alias,
+            line: 0,
+        },
+        end + 2,
+    ))
+}
+
+pub fn parse_links(line: str) -> Vec<Link> {
+    let links: Vec<Link> = Vec.new()
+    let i = 0u64
+    while i < line.len() {
+        if line.byte(i) == 33 && i + 2 < line.len() && line.byte(i + 1) == 91 && line.byte(i + 2) == 91 {
+            match parse_link_at(line, i, true) {
+                .Some((link, next)) => {
+                    links.push(link)
+                    i = next
+                    continue
+                },
+                .None => i += 1,
+            }
+            continue
+        }
+        if line.byte(i) == 91 && i + 1 < line.len() && line.byte(i + 1) == 91 {
+            match parse_link_at(line, i, false) {
+                .Some((link, next)) => {
+                    links.push(link)
+                    i = next
+                    continue
+                },
+                .None => i += 1,
+            }
+            continue
+        }
+        i += 1
+    }
+    links
+}
+
+pub fn document_links(d: Document) -> Vec<Link> {
+    let start = document_body_start(d)
+    let pair = masks(d.lines, start)
+    let fence = pair.0
+    let comment = pair.1
+    let links: Vec<Link> = Vec.new()
+    for i in start..d.lines.len() {
+        if fence[i] || comment[i] {
+            continue
+        }
+        for link in parse_links(d.lines[i]) {
+            let placed = link.clone()
+            placed.line = i + 1
+            links.push(placed)
+        }
+    }
+    links
+}
+
+// --- Tags -----------------------------------------------------------------
+
+priv fn is_tag_word_char(b: u8) -> bool {
+    (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95 || b == 45
+}
+
+priv fn scalar_strings(value: FmValue) -> Vec<str> {
+    match value {
+        .Str(s) => {
+            if s.is_empty() {
+                Vec.new()
+            } else {
+                let out: Vec<str> = Vec.new()
+                out.push(s.clone())
+                out
+            }
+        },
+        .List(items) => {
+            let out: Vec<str> = Vec.new()
+            for item in items {
+                for name in scalar_strings(item) {
+                    out.push(name.clone())
+                }
+            }
+            out
+        },
+        _ => Vec.new(),
+    }
+}
+
+priv fn frontmatter_tags(fm: Frontmatter) -> Vec<Tag> {
+    let tags: Vec<Tag> = Vec.new()
+    for idx in 0..fm.lines.len() {
+        let line = fm.lines[idx]
+        if !line.is_empty() && is_space_tab(line.byte(0)) {
+            continue
+        }
+        let colon = match first_index(line, ":") {
+            .Some(value) => value,
+            .None => continue,
+        }
+        if colon == 0 {
+            continue
+        }
+        let key = trim_ws(slice_str(line, 0, colon))
+        if !eq_fold(key, "tags") && !eq_fold(key, "tag") {
+            continue
+        }
+        let line_no = idx + 2
+        let value = trim_ws(slice_str(line, colon + 1, line.len()))
+        if !value.is_empty() {
+            match parse_frontmatter_value(value) {
+                .Ok(parsed) => {
+                    for name in scalar_strings(parsed) {
+                        tags.push(Tag { name: name.clone(), line: line_no })
+                    }
+                },
+                .Err(_) => (),
+            }
+            return tags
+        }
+        for j in idx + 1..fm.lines.len() {
+            let trimmed = trim_ws(fm.lines[j])
+            if trimmed != "-" && !trimmed.starts_with("- ") && !trimmed.starts_with("-\t") {
+                break
+            }
+            let item = trim_ws(slice_str(trimmed, 1, trimmed.len()))
+            if item.is_empty() {
+                tags.push(Tag { name: "", line: j + 2 })
+            } else {
+                match parse_scalar(item) {
+                    .Ok(parsed) => {
+                        for name in scalar_strings(parsed) {
+                            tags.push(Tag { name: name.clone(), line: j + 2 })
+                        }
+                    },
+                    .Err(_) => (),
+                }
+            }
+        }
+        return tags
+    }
+    tags
+}
+
+pub fn document_tags(d: Document) -> Vec<Tag> {
+    let tags: Vec<Tag> = Vec.new()
+    match d.frontmatter {
+        .Some(fm) => {
+            for tag in frontmatter_tags(fm) {
+                tags.push(tag.clone())
+            }
+        },
+        .None => (),
+    }
+    let start = document_body_start(d)
+    let pair = masks(d.lines, start)
+    let fence = pair.0
+    let comment = pair.1
+    for i in start..d.lines.len() {
+        if fence[i] || comment[i] {
+            continue
+        }
+        let line = d.lines[i]
+        let pos = 0u64
+        while pos < line.len() {
+            if line.byte(pos) != 35 {
+                pos += 1
+                continue
+            }
+            if pos > 0 {
+                let prev = line.byte(pos - 1)
+                if prev == 35 || is_tag_word_char(prev) {
+                    pos += 1
+                    continue
+                }
+            }
+            let end = pos + 1
+            while end < line.len() && is_tag_word_char(line.byte(end)) {
+                end += 1
+            }
+            if end == pos + 1 {
+                pos += 1
+                continue
+            }
+            while end < line.len() && line.byte(end) == 47 && end + 1 < line.len() && is_tag_word_char(line.byte(end + 1)) {
+                end += 1
+                while end < line.len() && is_tag_word_char(line.byte(end)) {
+                    end += 1
+                }
+            }
+            tags.push(Tag { name: slice_str(line, pos + 1, end), line: i + 1 })
+            pos = end
+        }
+    }
+    tags
+}
+
+/// Render a scalar (string, bool, number or null) as YAML.
+/// Lists are rendered
+/// by callers as block lists.
+pub fn format_frontmatter_scalar(value: FmValue) -> str {
+    match value {
+        .Null => "null",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Int(n) => {
+            let out = ""
+            out.push_i64(n)
+            out
+        }
+        .Float(f) => {
+            let out = ""
+            std.text.push_f64_shortest(mut out, f)
+            out
+        }
+        .Str(s) => {
+            if needs_yaml_quoting(s) {
+                quote_yaml_string(s)
+            } else {
+                s.clone()
+            }
+        }
+        .List(_) => "",
+    }
+}
+
+priv fn quote_yaml_string(s: str) -> str {
+    let out = "\""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34 {
+            out.push("\\\"")
+        } else if b == 92 {
+            out.push("\\\\")
+        } else if b == 10 {
+            out.push("\\n")
+        } else if b == 13 {
+            out.push("\\r")
+        } else if b == 9 {
+            out.push("\\t")
+        } else if b < 32 {
+            out.push("\\u00")
+            push_hex_digit_yaml(mut out, (b / 16).to_u64())
+            push_hex_digit_yaml(mut out, (b % 16).to_u64())
+        } else if b < 128 {
+            out.push_byte(b)
+        } else {
+            let j = i + 1
+            while j < s.len() && s.byte(j) >= 128 {
+                j += 1
+            }
+            out.push(s[i..j].clone())
+        }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn push_hex_digit_yaml(mut out: str, n: u64) {
+    if n < 10 {
+        out.push_byte((48 + n.to_u8()) & 127)
+    } else {
+        out.push_byte((87 + n.to_u8()) & 127)
+    }
+}
+
+priv fn needs_yaml_quoting(s: str) -> bool {
+    if s.is_empty() || s != trim_ws(s) {
+        return true
+    }
+    let lowered = std.text.lower(s)
+    if lowered == "true" || lowered == "false" || lowered == "null" || lowered == "~" {
+        return true
+    }
+    if s.contains(": ") || s.ends_with(":") || s.contains(" #") ||
+        s.starts_with("#") || s.starts_with("-") || s.starts_with("[") ||
+        s.starts_with("{") || s.contains("\"") || s.contains("'") {
+        return true
+    }
+    if parse_i64_opt(s).is_some() {
+        return true
+    }
+    if parse_f64_opt(s).is_some() && has_digit(s) {
+        return true
+    }
+    false
+}

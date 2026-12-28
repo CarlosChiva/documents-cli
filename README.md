@@ -1,6 +1,6 @@
 # doc — CLI for Obsidian-style Markdown documentation
 
-`doc` (version `0.1.0`) is a small Go command-line tool for
+`doc` (version `0.1.0`) is a small Blood command-line tool for
 working with plain Markdown documentation in a repository's
 `docs/` directory. It reads only what you need — outlines,
 search hits, and single sections — and edits sections and
@@ -9,7 +9,7 @@ frontmatter without rewriting the rest of the file.
 It does not depend on the Obsidian app, plugins, or
 `.obsidian/`: it works on the Markdown files themselves (ATX
 headings, `[[links]]`, frontmatter, tags). The install scripts
-are Bash and build a single binary with Go; there are no runtime
+are Bash and build a single binary with Blood; there are no runtime
 dependencies beyond the binary itself.
 
 ## What it does
@@ -27,6 +27,10 @@ dependencies beyond the binary itself.
 - **Agent skill** — `install.sh` also installs
   `skills/doc/SKILL.md` so AI agents use `doc` efficiently
   (see [Agent skill](#agent-skill) and [AGENTS](#agents)).
+- **Self-management** — `doc check`, `doc update`, and
+  `doc uninstall` manage the `doc` installation itself
+  without a checkout (see [Updating](#updating) and
+  [Uninstallation](#uninstallation)).
 
 ## Contents
 
@@ -67,8 +71,8 @@ doc get guide --heading Guide/Install
 
 ## Requirements
 
-- **Go 1.26 or newer** — declared in `go.mod`; `install.sh`
-  checks for `go` and exits non-zero (code `1`) if it is
+- **Blood** (with Clang 16+) — `install.sh`
+  checks for `blood` and exits with code `1` if it is
   missing.
 - **git** — to clone the repository and to update it with
   `update.sh`; not needed to build or install from a downloaded
@@ -158,15 +162,18 @@ the exact usage.
 If you only want the binary (no skill), build it directly:
 
 ```sh
-go build -o "$HOME/.local/bin/doc" ./cmd/doc
+cd blood
+blood pkg fetch
+blood build -o "$HOME/.local/bin/doc"
 ```
 
-Run this from the repository root; it produces the same `doc`
-binary that `install.sh` installs.
+Run `blood pkg fetch` first, as `install.sh` does, then build
+from `blood/`; it produces the same `doc` binary that
+`install.sh` installs.
 
 ## Updating
 
-On another machine, with no checkout, no Go and no cron, check
+On another machine, with no checkout and no cron, check
 whether a newer release is available and install it:
 
 ```sh
@@ -204,7 +211,7 @@ inherited by `install.sh` as usual.
 
 `update.sh` aborts with exit code `1` before touching the
 installed binary when the checkout is not a Git work tree (for
-example, a downloaded ZIP), `git` or `go` is missing, `HEAD` is
+example, a downloaded ZIP), `git` or `blood` is missing, `HEAD` is
 detached, tracked files are dirty (untracked files are
 ignored), no upstream is configured, the pull fails, or
 `install.sh` is missing or not executable. Unknown arguments and
@@ -215,13 +222,14 @@ To update an archive install, clone the repository and run
 ## Releases
 
 Releases are published from `main` by GitHub Actions. To publish
-one, bump `var Version` in `internal/cli/cli.go` by hand and push
-to `main`. The workflow extracts that version, and if the tag
-`v<Version>` does not exist yet it builds prebuilt binaries for
-Linux and macOS on amd64 and arm64 (plus `checksums.txt`) and
-creates the GitHub Release `v<Version>`. Pushing without a bump
-is a no-op: the workflow sees the existing tag and skips the
-build and the release.
+one, bump `version` in `blood/package.blood` by hand and push to
+`main`. The workflow extracts that version, and if the tag
+`v<version>` does not exist yet it builds prebuilt binaries with
+Blood for Linux and macOS on amd64 and arm64 (plus the helper
+scripts `doc-check.sh`, `doc-update.sh`, and `doc-uninstall.sh`
+and `checksums.txt`) and creates the GitHub Release
+`v<version>`. Pushing without a bump is a no-op: the workflow
+sees the existing tag and skips the build and the release.
 
 ## AGENTS
 
@@ -234,11 +242,11 @@ explicitly authorizes it.
 
 ```sh
 command -v git
-command -v go
-go version        # must be go1.26 or newer (see go.mod)
+command -v blood
+blood --version   # requires Clang 16+ to build
 ```
 
-If `git` or `go` is missing, stop and report which one is
+If `git` or `blood` is missing, stop and report which one is
 missing. Do not claim the installation succeeded.
 
 ### 2. Download the repository
@@ -269,7 +277,7 @@ is missing, not that the repository does not exist.
 ### 3. Install
 
 Run from the checkout root. `install.sh` resolves its own
-directory, builds `./cmd/doc`, and installs exactly one skill
+directory, builds the binary from `blood/`, and installs exactly one skill
 location:
 
 ```sh
@@ -330,32 +338,50 @@ for exact flags. Do not invent flags.
 ### 7. Uninstall (when done)
 
 ```sh
-cd ~/documents-cli
-./uninstall.sh
+doc uninstall
 ```
+
+This needs no checkout. From a checkout, `./uninstall.sh`
+is the legacy equivalent.
 
 If any step fails, stop and report the exact command and exit
 code; do not continue as if the installation had succeeded.
 
 ## Uninstallation
 
+On another machine, with no checkout and no cron, remove
+the binary and the skill with:
+
+```sh
+doc uninstall
+```
+
+Removes the binary from `${DOC_INSTALL_DIR:-$HOME/.local/bin}/doc`
+and only `SKILL.md` from both `$HOME/.agents/skills/doc/` and
+`$HOME/.claude/skills/doc/` (a skill directory is removed only
+if it is then empty). It is idempotent (missing files are not
+errors, and when nothing is removed it prints `nothing to
+remove`), and respects `DOC_INSTALL_DIR` and the `--skill-dir`
+/ `DOC_SKILL_DIR` override (the flag wins over the variable), in
+which case only that skill directory is cleaned. User `docs/`
+content, the repository, and other skills are never touched.
+
+### From a checkout (legacy)
+
+From a checkout, the legacy equivalent is:
+
 ```sh
 ./uninstall.sh
 ```
 
-Removes the binary from `${DOC_INSTALL_DIR:-$HOME/.local/bin}/doc`
-and the skill from both `$HOME/.agents/skills/doc/` and
-`$HOME/.claude/skills/doc/`. It is idempotent (missing files are
-not errors) and respects `DOC_INSTALL_DIR` and the
-`--skill-dir` / `DOC_SKILL_DIR` override, in which case only that
-skill directory is cleaned. User `docs/` content, the repository,
-and other skills are never touched.
+It removes the same binary and skill locations as
+`doc uninstall`.
 
 ## Root resolution
 
 Every docs command resolves the docs root in this order
-(`check` and `update` are machine commands that take no
-`--root`):
+(`check`, `update` and `uninstall` are machine commands that
+take no `--root`):
 
 1. `--root <dir>` — wins. Accepted before or after the
    subcommand (`doc --root docs outline x` and
@@ -391,18 +417,19 @@ separators; the `.md` extension is optional.
 | `doc link add <file> --target <note> [...]` | Insert a `[[...]]` link |
 | `doc check` | Check whether a newer release is available |
 | `doc update [--check]` | Download, verify and install the latest release |
+| `doc uninstall [--skill-dir <dir>]` | Remove the doc binary and skill (idempotent) |
 | `doc help [<command>]`, `doc --version` | Help / version |
 
 `doc help <command>` (or `<command> -h`) shows the exact flags
-for a command. `doc check` and `doc update` are machine
-commands: they take no `--root` and do not need a `docs/`
-directory.
+for a command. `doc check`, `doc update` and `doc uninstall`
+are machine commands: they take no `--root` and do not need a
+`docs/` directory.
 
 ### Flags
 
 | Flag | Commands | Meaning |
 |------|----------|---------|
-| `--root <dir>` | all except `check` and `update` | Docs root (before or after the subcommand) |
+| `--root <dir>` | all except `check`, `update` and `uninstall` | Docs root (before or after the subcommand) |
 | `--format lines\|json` | `outline`, `search`, `meta`, `links` | Output format (default `lines`) |
 | `--heading <selector>` | `get`, `search`, `links`, `section`, `link add` | Heading path `A/B/C` (or new heading text for `section add`) |
 | `--level N` | `get`, `section`, `section add` | Heading level filter (final heading only) |
@@ -415,7 +442,7 @@ directory.
 | `--tag <tag>` | `search` | Only files carrying this tag |
 | `--max N` | `search` | Maximum hits (default `20`, `0` = unlimited) |
 | `--context N` | `search` | Context lines around `body` hits (default `0`) |
-| `--regex` | `search` | Treat the query as a Go regexp |
+| `--regex` | `search` | Treat the query as a regular expression |
 | `--direction out\|in\|both` | `links` | Outgoing, backlinks, or both (default `out`) |
 | `--type link\|embed\|all` | `links` | Link kind filter (default `all`) |
 | `--title <text>`, `--tags <tag>[,<tag>...]` | `new` | Frontmatter generation |
@@ -431,7 +458,8 @@ directory.
 | `--body <text>`, `--body-file <path>\|-` | `new`, `section` | Body content (inline, file, or stdin) |
 | `--dry-run` | all write commands | Print a unified diff instead of writing |
 | `--check` | `update` | Only report whether an update is available (like `doc check`); downloads nothing |
-| `-h`, `--help` | `check`, `update` | Show the command's usage and exit `0` |
+| `--skill-dir <dir>` (or `--skill-dir=<dir>`) | `uninstall` | Remove the skill from `<dir>` instead of the two default locations; overrides `DOC_SKILL_DIR` |
+| `-h`, `--help` | `check`, `update`, `uninstall` | Show the command's usage and exit `0` |
 
 Heading selectors are paths `A/B/C` matched against a heading's
 ancestor chain, case-insensitive by default. A section runs from
@@ -499,7 +527,9 @@ prints `no changes` and exits `0`.
 
 `install.sh` also installs `skills/doc/SKILL.md` so AI agents
 know how to use `doc` efficiently (minimum-token reads,
-`--dry-run`-first writes, exit codes). By default it goes to
+`--dry-run`-first writes, exit codes). The skill also covers
+updating and uninstalling `doc` itself (`doc check`/`doc update`
+and `doc uninstall`). By default it goes to
 `$HOME/.agents/skills/doc/`; with `--claude` it goes to
 `$HOME/.claude/skills/doc/` instead. Re-running `install.sh`
 overwrites the skill.
@@ -515,11 +545,20 @@ overwrites the skill.
 
 - `doc check` exits `0` even when an update is available (also
   when up to date or the local version is newer); it exits `2`
-  on usage, network, parse or no-release errors.
+  on usage, network/HTTP/parse errors, no release, missing
+  `curl`, invalid local or remote version, empty API base, or
+  invalid `DOC_REPO`.
 - `doc update` exits `0` on success or when already up to date,
-  `2` on usage, network or parse errors fetching the latest
-  release, or when the asset or `checksums.txt` is missing, and
-  `4` on download, checksum, install or verification failure.
+  `1` only for a missing sibling `doc-check.sh` in `--check`,
+  `2` on usage, network/HTTP/parse errors, unsupported OS/arch,
+  or a missing asset, helper-script asset, or `checksums.txt`,
+  and `4` on download, checksum, install, or
+  verification-after-restore failures.
+- `doc uninstall` exits `0` on success or when there is nothing
+  to remove (idempotent), `2` on usage errors (unknown flag,
+  extra argument, missing or empty `--skill-dir`, or `--root`),
+  and `4` when the home or install directory cannot be resolved,
+  a removal fails, or `doc` or a `SKILL.md` is a directory.
 
 ## Limitations
 
@@ -538,18 +577,17 @@ overwrites the skill.
 
 Layout:
 
-- `cmd/doc/main.go` — entry point.
-- `internal/cli/` — command dispatch and subcommands.
-- `internal/markdown/` — headings, sections, frontmatter,
-  links, and tags.
-- `internal/root/` — docs-root resolution.
-- `internal/write/` — atomic writes and unified diffs.
+- `blood/` — Blood package (`blood/package.blood`); entry
+  `doc.main`.
+- `scripts/` — delegated `doc-check.sh`, `doc-update.sh`, and
+  `doc-uninstall.sh` helpers and `gen-version.sh`.
 - `skills/doc/SKILL.md` — the installed agent skill.
 - `install.sh`, `uninstall.sh`, `update.sh` — install,
   update (pull and reinstall), and remove the binary and the
   skill.
+- `.github/workflows/release.yml` — release workflow.
 
 ```sh
-go build -o /tmp/doc ./cmd/doc
-go test ./...
+cd blood && blood test
+cd blood && blood build -o /tmp/doc
 ```

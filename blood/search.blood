@@ -1,0 +1,681 @@
+/// `doc search`: literal or regex search over the `*.md` files
+/// under the root. Reads never create anything.
+namespace doc
+
+priv const SEARCH_USAGE: str = """
+Usage: doc search <query> [--scope headings|body|links|tags|frontmatter|all]
+                      [--path <glob> ...] [--tag <tag>] [--heading <selector>]
+                      [--max N] [--context N] [--case-sensitive] [--regex]
+                      [--format lines|json]
+
+Search all .md files under the root. Multiple query words are
+joined with a space. Zero hits produce no output, exit 0.
+"""
+
+@derive(std.Json)
+pub struct SearchHit {
+    pub file: str,
+    pub line: u64,
+    pub scope: str,
+    pub excerpt: str,
+}
+
+priv struct SearchMatcher {
+    pub query: str,
+    pub case_sensitive: bool,
+    pub re: Option<regex.Matcher>,
+}
+
+priv fn matcher_match_text(m: SearchMatcher, s: str) -> bool {
+    match m.re {
+        .Some(re) => regex.is_match(re, s),
+        .None => {
+            if m.case_sensitive {
+                s.contains(m.query)
+            } else {
+                std.text.lower(s).contains(std.text.lower(m.query))
+            }
+        }
+    }
+}
+
+priv fn matcher_match_tag(m: SearchMatcher, name: str, tag_query: str) -> bool {
+    let query = if tag_query.starts_with("#") { tag_query[1..].clone() } else { tag_query.clone() }
+    match m.re {
+        .Some(re) => regex.is_match(re, name),
+        .None => {
+            if m.case_sensitive {
+                name == query
+            } else {
+                std.text.lower(name) == std.text.lower(query)
+            }
+        }
+    }
+}
+
+priv fn trim_ws(s: str) -> str {
+    let start = 0u64
+    while start < s.len() && is_ws_byte(s.byte(start)) {
+        start += 1
+    }
+    let end = s.len()
+    while end > start && is_ws_byte(s.byte(end - 1)) {
+        end -= 1
+    }
+    s[start..end].clone()
+}
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+priv fn parse_repeated_string_flag(args: Vec<str>, name: str) -> (Vec<str>, Vec<str>, bool) {
+    let values: Vec<str> = Vec.new()
+    let rest: Vec<str> = Vec.new()
+    let plain = "--$name"
+    let prefix = "--$name="
+    let i = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == plain {
+            if i + 1 >= args.len() {
+                return (Vec.new(), Vec.new(), false)
+            }
+            values.push(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if arg.starts_with(prefix) {
+            values.push(arg[prefix.len()..].clone())
+            i += 1
+            continue
+        }
+        rest.push(arg.clone())
+        i += 1
+    }
+    (values, rest, true)
+}
+
+priv fn normalize_scope(scope: str) -> str {
+    if scope == "headings" || scope == "body" || scope == "links" || scope == "tags" || scope == "frontmatter" || scope == "all" {
+        scope.clone()
+    } else {
+        ""
+    }
+}
+
+priv fn valid_selector_shape(selector: str) -> bool {
+    if trim_ws(selector).is_empty() {
+        return false
+    }
+    for part in selector.split("/") {
+        if trim_ws(part).is_empty() {
+            return false
+        }
+    }
+    true
+}
+
+priv fn run_search(args: Vec<str>, pre_root: str, has_pre: bool, cwd: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let peeled = peel_root("search", args)
+    if peeled.3 == 1 {
+        return EXIT_OK
+    }
+    if peeled.3 != 0 {
+        return peeled.3
+    }
+    let scope = "all"
+    let format = "lines"
+    let max = 20u64
+    let context = 0u64
+    let paths_pair = parse_repeated_string_flag(peeled.2, "path")
+    if !paths_pair.2 {
+        std.sys.Stdio.eprintln("doc search: --path requires a value")
+        return EXIT_USAGE
+    }
+    let paths = paths_pair.0
+    let tag_pair = extract_string_flag(paths_pair.1, "tag")
+    if !tag_pair.3 {
+        std.sys.Stdio.eprintln("doc search: --tag requires a non-empty value")
+        return EXIT_USAGE
+    }
+    let heading_pair = extract_string_flag(tag_pair.2, "heading")
+    if !heading_pair.3 {
+        std.sys.Stdio.eprintln("doc search: --heading requires a non-empty value")
+        return EXIT_USAGE
+    }
+    let scope_pair = extract_string_flag(heading_pair.2, "scope")
+    if !scope_pair.3 {
+        std.sys.Stdio.eprintln("doc search: --scope requires a value")
+        return EXIT_USAGE
+    }
+    let scope = if scope_pair.1 { scope_pair.0 } else { scope }
+    let format_pair = parse_format_flag(scope_pair.2)
+    if !format_pair.2 {
+        std.sys.Stdio.eprintln("doc search: --format must be lines or json")
+        return EXIT_USAGE
+    }
+    let format = if format_pair.0 != "" { format_pair.0 } else { format }
+    let max_pair = parse_u64_flag(format_pair.1, "max", 0, 0)
+    if !max_pair.3 {
+        std.sys.Stdio.eprintln("doc search: --max must be a non-negative integer")
+        return EXIT_USAGE
+    }
+    let max = if max_pair.1 { max_pair.0 } else { max }
+    let context_pair = parse_u64_flag(max_pair.2, "context", 0, 0)
+    if !context_pair.3 {
+        std.sys.Stdio.eprintln("doc search: --context must be a non-negative integer")
+        return EXIT_USAGE
+    }
+    let context = if context_pair.1 { context_pair.0 } else { context }
+    let case_pair = parse_bool_flag(context_pair.2, "case-sensitive")
+    if !case_pair.2 {
+        std.sys.Stdio.eprintln("doc search: --case-sensitive takes true or false")
+        return EXIT_USAGE
+    }
+    let case_sensitive = case_pair.0
+    let regex_pair = parse_bool_flag(case_pair.1, "regex")
+    if !regex_pair.2 {
+        std.sys.Stdio.eprintln("doc search: --regex takes true or false")
+        return EXIT_USAGE
+    }
+    let rest = regex_pair.1
+    let use_regex = regex_pair.0
+    if rest.is_empty() {
+        std.sys.Stdio.eprintln("doc search: a query is required")
+        return EXIT_USAGE
+    }
+    for arg in rest {
+        if arg.starts_with("-") {
+            std.sys.Stdio.eprintln("doc search: unknown flag \"$arg\"")
+            return EXIT_USAGE
+        }
+    }
+    let scope = normalize_scope(scope)
+    if scope.is_empty() {
+        std.sys.Stdio.eprintln("doc search: --scope must be headings, body, links, tags, frontmatter or all")
+        return EXIT_USAGE
+    }
+    for pattern in paths {
+        if !validate_path_glob(pattern) {
+            std.sys.Stdio.eprintln("doc search: invalid --path pattern \"$pattern\"")
+            return EXIT_USAGE
+        }
+    }
+    if heading_pair.1 && !valid_selector_shape(heading_pair.0) {
+        std.sys.Stdio.eprintln("doc search: invalid --heading selector \"$heading_pair.0\"")
+        return EXIT_USAGE
+    }
+    let query = std.text.join(rest, " ")
+    if query.is_empty() {
+        std.sys.Stdio.eprintln("doc search: a query is required")
+        return EXIT_USAGE
+    }
+    let matcher = SearchMatcher {
+        query: query.clone(),
+        case_sensitive,
+        re: .None,
+    }
+    let matcher = if use_regex {
+        let pattern = if case_sensitive { query.clone() } else { "(?i)$query" }
+        match try regex.Matcher.compile(pattern, regex.CompileOptions {}) {
+            .Ok(re) => SearchMatcher { query: query.clone(), case_sensitive, re: .Some(re) },
+            .Err(_) => {
+                std.sys.Stdio.eprintln("doc search: invalid regex")
+                return EXIT_USAGE
+            }
+        }
+    } else {
+        matcher
+    }
+    let pair = effective_root(pre_root, has_pre, peeled.0, peeled.1)
+    let resolved = doc.root.resolve_read_root(cwd, pair.0, pair.1)
+    if resolved.1 != EXIT_OK {
+        return resolved.1
+    }
+    let files = match walk_markdown_files(resolved.0) {
+        .Ok(listed) => listed,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("doc search: cannot scan root")
+            return EXIT_USAGE
+        }
+    }
+    let hits: Vec<SearchHit> = Vec.new()
+    for display in files {
+        if max > 0 && hits.len() >= max {
+            break
+        }
+        if !paths.is_empty() && !any_glob_matches(paths, display) {
+            continue
+        }
+        let full = std.path.join(resolved.0, display)
+        let raw = try {
+            std.sys.Fs.read_text(full)?
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("doc search: cannot read $display")
+                return EXIT_USAGE
+            }
+        }
+        let document = doc.markdown.parse(raw)
+        if tag_pair.1 && !has_tag(document, tag_pair.0, matcher) {
+            continue
+        }
+        let section_start = 0u64
+        let section_end = document.lines.len()
+        if heading_pair.1 {
+            match doc.markdown.document_find_section(document, heading_pair.0, doc.markdown.SelectorOptions { case_sensitive }) {
+                .Ok(section) => {
+                    section_start = section.start
+                    section_end = section.end
+                }
+                .Err(_) => continue,
+            }
+        }
+        for hit in search_file(document, display, scope, context, matcher, section_start, section_end) {
+            hits.push(hit.clone())
+        }
+        if max > 0 && hits.len() > max {
+            let truncated: Vec<SearchHit> = Vec.new()
+            for i in 0..max {
+                truncated.push(hits[i].clone())
+            }
+            hits = truncated
+        }
+    }
+    if format == "json" {
+        out("${std.json.encode(hits)}\n")
+        return EXIT_OK
+    }
+    for hit in hits {
+        out("${hit.file}:${hit.line}:${hit.scope}:${hit.excerpt}\n")
+    }
+    EXIT_OK
+}
+
+priv fn has_tag(document: doc.markdown.Document, tag: str, matcher: SearchMatcher) -> bool {
+    for t in doc.markdown.document_tags(document) {
+        if matcher_match_tag(matcher, t.name, tag) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn heading_for_line(document: doc.markdown.Document, line_no: u64) -> Option<doc.markdown.Heading> {
+    for h in document.headings {
+        if h.line == line_no {
+            return .Some(h.clone())
+        }
+    }
+    .None
+}
+
+priv fn tags_for_line(document: doc.markdown.Document, line_no: u64) -> Vec<str> {
+    let names: Vec<str> = Vec.new()
+    for t in doc.markdown.document_tags(document) {
+        if t.line == line_no {
+            names.push(t.name.clone())
+        }
+    }
+    names
+}
+
+priv fn search_file(document: doc.markdown.Document, display: str, scope: str, context: u64, matcher: SearchMatcher, section_start: u64, section_end: u64) -> Vec<SearchHit> {
+    let masks = doc.markdown.masks(document.lines, doc.markdown.document_body_start(document))
+    let fence = masks.0
+    let comment = masks.1
+    let hits: Vec<SearchHit> = Vec.new()
+    let emitted: Vec<u64> = Vec.new()
+    let i = 0u64
+    while i < document.lines.len() {
+        if i < section_start || i >= section_end {
+            i += 1
+            continue
+        }
+        let line = document.lines[i]
+        let is_frontmatter = match document.frontmatter {
+            .Some(fm) => i < fm.end_line - 1,
+            .None => false,
+        }
+        let heading = heading_for_line(document, i + 1)
+        let tags = tags_for_line(document, i + 1)
+        let line_hit = search_line(line, is_frontmatter, heading, fence[i], comment[i], tags, scope, matcher)
+        if !line_hit.1 {
+            i += 1
+            continue
+        }
+        let excerpt = if line_hit.0 == "headings" {
+            match heading {
+                .Some(h) => h.text.clone(),
+                .None => trim_ws(line),
+            }
+        } else {
+            trim_ws(line)
+        }
+        if context > 0 && line_hit.2 {
+            // Emit preceding context lines (bounded by section).
+            let first = if i > context { i - context } else { 0 }
+            let k = first
+            while k < section_start {
+                k += 1
+            }
+            while k < i {
+                if !emitted.contains(k) {
+                    emitted.push(k)
+                    hits.push(SearchHit { file: display.clone(), line: k + 1, scope: "ctx", excerpt: trim_ws(document.lines[k]) })
+                }
+                k += 1
+            }
+            emitted.push(i)
+            hits.push(SearchHit { file: display.clone(), line: i + 1, scope: line_hit.0, excerpt: excerpt.clone() })
+            let last = if i + context >= section_end { section_end - 1 } else if i + context >= document.lines.len() { document.lines.len() - 1 } else { i + context }
+            let k2 = i + 1
+            while k2 <= last && k2 < section_end && k2 < document.lines.len() {
+                if !emitted.contains(k2) {
+                    emitted.push(k2)
+                    hits.push(SearchHit { file: display.clone(), line: k2 + 1, scope: "ctx", excerpt: trim_ws(document.lines[k2]) })
+                }
+                k2 += 1
+            }
+            i += 1
+            continue
+        }
+        emitted.push(i)
+        hits.push(SearchHit { file: display.clone(), line: i + 1, scope: line_hit.0, excerpt })
+        i += 1
+    }
+    hits
+}
+
+priv fn search_line(line: str, is_frontmatter: bool, heading: Option<doc.markdown.Heading>, in_fence: bool, in_comment: bool, tags: Vec<str>, scope: str, matcher: SearchMatcher) -> (str, bool, bool) {
+    let match_line = matcher_match_text(matcher, line)
+    let match_heading = match heading {
+        .Some(h) => matcher_match_text(matcher, h.text),
+        .None => false,
+    }
+    let match_tags = false
+    for name in tags {
+        if matcher_match_tag(matcher, name, matcher.query) {
+            match_tags = true
+            break
+        }
+    }
+    let contains_link = !doc.markdown.parse_links(line).is_empty()
+    if scope == "frontmatter" {
+        if is_frontmatter && match_line {
+            return ("frontmatter", true, false)
+        }
+    } else if scope == "headings" {
+        if match_heading {
+            return ("headings", true, false)
+        }
+    } else if scope == "body" {
+        if !is_frontmatter && !in_comment && match_line {
+            return ("body", true, true)
+        }
+    } else if scope == "links" {
+        if !is_frontmatter && !in_fence && !in_comment && contains_link && match_line {
+            return ("links", true, false)
+        }
+    } else if scope == "tags" {
+        if !tags.is_empty() && match_tags {
+            return ("tags", true, false)
+        }
+    } else if scope == "all" {
+        if is_frontmatter && match_line {
+            return ("frontmatter", true, false)
+        }
+        if match_heading {
+            return ("headings", true, false)
+        }
+        if !tags.is_empty() && match_tags {
+            return ("tags", true, false)
+        }
+        if !is_frontmatter && !in_fence && !in_comment && contains_link && match_line {
+            return ("links", true, false)
+        }
+        if !is_frontmatter && !in_comment && match_line {
+            return ("body", true, true)
+        }
+    }
+    ("", false, false)
+}
+
+// --- Path globs -----------------------------------------------------------
+
+priv fn any_glob_matches(patterns: Vec<str>, p: str) -> bool {
+    for pattern in patterns {
+        if match_path_glob(pattern, p) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn match_path_glob(pattern: str, p: str) -> bool {
+    match_segments(pattern.split("/"), p.split("/"))
+}
+
+priv fn match_segments(pat: Vec<str>, segs: Vec<str>) -> bool {
+    if pat.is_empty() {
+        return segs.is_empty()
+    }
+    if pat[0] == "**" {
+        let skip = 0u64
+        while skip <= segs.len() {
+            if match_segments(pat.slice(1, pat.len()), segs.slice(skip, segs.len())) {
+                return true
+            }
+            skip += 1
+        }
+        return false
+    }
+    if segs.is_empty() {
+        return false
+    }
+    if !segment_match(pat[0], segs[0]) {
+        return false
+    }
+    match_segments(pat.slice(1, pat.len()), segs.slice(1, segs.len()))
+}
+
+priv fn validate_path_glob(pattern: str) -> bool {
+    for seg in pattern.split("/") {
+        if seg == "**" {
+            continue
+        }
+        if !validate_segment_pattern(seg) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn validate_segment_pattern(seg: str) -> bool {
+    let i = 0u64
+    while i < seg.len() {
+        let b = seg.byte(i)
+        if b == 92 {
+            if i + 1 >= seg.len() {
+                return false
+            }
+            i += 2
+            continue
+        }
+        if b == 91 {
+            // Find the closing ].
+            let j = i + 1
+            let neg = false
+            if j < seg.len() && (seg.byte(j) == 94 || seg.byte(j) == 33) {
+                neg = true
+                let _ = neg
+            }
+            let k = j
+            if k < seg.len() && seg.byte(k) == 93 {
+                k += 1
+            }
+            while k < seg.len() && seg.byte(k) != 93 {
+                k += 1
+            }
+            if k >= seg.len() {
+                return false
+            }
+            if !validate_class_body(seg, j, k) {
+                return false
+            }
+            i = k + 1
+            continue
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn validate_class_body(seg: str, from: u64, to: u64) -> bool {
+    // from points just past '[' (and the negation marker is
+    // skipped by the caller); to is the index of ']'.
+    let i = from
+    if i < to && (seg.byte(i) == 94 || seg.byte(i) == 33) {
+        i += 1
+    }
+    while i < to {
+        if seg.byte(i) == 92 {
+            i += 2
+            continue
+        }
+        if i + 2 < to && seg.byte(i + 1) == 45 {
+            if seg.byte(i) > seg.byte(i + 2) {
+                return false
+            }
+            i += 3
+            continue
+        }
+        i += 1
+    }
+    true
+}
+
+/// Match one path segment against a glob pattern (`*` and `?`
+/// never cross a `/`, which segmenting already guarantees).
+priv fn segment_match(pattern: str, seg: str) -> bool {
+    segment_match_from(pattern, mut 0, seg, mut 0)
+}
+
+priv fn segment_match_from(pattern: str, mut pi: u64, seg: str, mut si: u64) -> bool {
+    while pi < pattern.len() {
+        let b = pattern.byte(pi)
+        if b == 42 {
+            // Collapse consecutive stars.
+            let pj = pi
+            while pj < pattern.len() && pattern.byte(pj) == 42 {
+                pj += 1
+            }
+            if pj >= pattern.len() {
+                return true
+            }
+            let sj = si
+            while sj <= seg.len() {
+                if segment_match_from(pattern, mut pj, seg, mut sj) {
+                    return true
+                }
+                sj += 1
+            }
+            return false
+        }
+        if si >= seg.len() {
+            return false
+        }
+        if b == 63 {
+            pi += 1
+            si += 1
+            continue
+        }
+        if b == 92 {
+            if pi + 1 >= pattern.len() {
+                return false
+            }
+            if pattern.byte(pi + 1) != seg.byte(si) {
+                return false
+            }
+            pi += 2
+            si += 1
+            continue
+        }
+        if b == 91 {
+            let class = parse_class(pattern, pi)
+            if class.0.is_none() {
+                return false
+            }
+            let matched = class_match(class.1, seg.byte(si))
+            if !matched {
+                return false
+            }
+            pi = class.2
+            si += 1
+            continue
+        }
+        if b != seg.byte(si) {
+            return false
+        }
+        pi += 1
+        si += 1
+    }
+    si >= seg.len()
+}
+
+priv fn parse_class(pattern: str, start: u64) -> (Option<()>, (bool, Vec<(u8, u8)>), u64) {
+    // Returns (found, (negated, ranges), index just past ']').
+    let i = start + 1
+    let neg = false
+    if i < pattern.len() && (pattern.byte(i) == 94 || pattern.byte(i) == 33) {
+        neg = true
+        i += 1
+    }
+    let ranges: Vec<(u8, u8)> = Vec.new()
+    if i < pattern.len() && pattern.byte(i) == 93 {
+        ranges.push((93, 93))
+        i += 1
+    }
+    while i < pattern.len() && pattern.byte(i) != 93 {
+        let lo = if pattern.byte(i) == 92 && i + 1 < pattern.len() {
+            let v = pattern.byte(i + 1)
+            i += 2
+            v
+        } else {
+            let v = pattern.byte(i)
+            i += 1
+            v
+        }
+        if i + 1 < pattern.len() && pattern.byte(i) == 45 && pattern.byte(i + 1) != 93 {
+            i += 1
+            let hi = if pattern.byte(i) == 92 && i + 1 < pattern.len() {
+                let v = pattern.byte(i + 1)
+                i += 2
+                v
+            } else {
+                let v = pattern.byte(i)
+                i += 1
+                v
+            }
+            ranges.push((lo, hi))
+        } else {
+            ranges.push((lo, lo))
+        }
+    }
+    if i >= pattern.len() {
+        return (.None, (false, Vec.new()), i)
+    }
+    (.Some(()), (neg, ranges), i + 1)
+}
+
+priv fn class_match(class: (bool, Vec<(u8, u8)>), b: u8) -> bool {
+    let inside = false
+    for range in class.1 {
+        if b >= range.0 && b <= range.1 {
+            inside = true
+            break
+        }
+    }
+    if class.0 { !inside } else { inside }
+}

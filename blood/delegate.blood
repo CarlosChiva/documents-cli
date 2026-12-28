@@ -1,0 +1,166 @@
+/// Delegation of `check`, `update` and `uninstall` to the
+/// shell helper scripts installed alongside the binary
+/// (`scripts/doc-{check,update,uninstall}.sh`). The scripts
+/// are located next to `std.sys.Process.self_path()` (never
+/// relative to the working directory), run as `sh <script>
+/// <forwarded args>` with inherited stdout/stderr and no
+/// timeout, and their exit code is propagated. Signals and
+/// a missing script yield exit 1; `--root` is rejected
+/// with exit 2.
+namespace doc
+
+pub const CHECK_USAGE: str = """
+Usage: doc check
+
+Check whether a newer release is available on GitHub by
+comparing the compiled version against the latest release.
+Prints the local and remote versions and whether an update is
+available, the versions are equal, or the local version is
+newer. Exit 0 in all three cases; exit 2 on usage, network,
+HTTP or parse errors, missing curl, invalid versions, empty
+API base, invalid responses, or when no release exists yet.
+
+The repository defaults to CarlosChiva/documents-cli;
+override it with DOC_REPO=owner/name.
+"""
+
+pub const UPDATE_USAGE: str = """
+Usage: doc update [--check]
+
+Download the latest release from GitHub, verify its SHA-256
+against checksums.txt, and install it as doc in
+DOC_INSTALL_DIR (default $$HOME/.local/bin). If the compiled version
+is already the latest or newer, prints the status and exits 0
+without downloading.
+
+--check only reports whether an update is available, like
+doc check, and downloads nothing. Exit 0 on success or when
+already up to date; exit 1 only when --check finds no
+sibling doc-check.sh; exit 2 on usage, network/HTTP/parse
+errors, missing curl, invalid versions, empty API base,
+unsupported OS/architecture, or when an asset, helper-script
+asset or checksums.txt is missing; exit 4 on download,
+checksum, installation or verification failures (including
+verification failure after restoring the previous binary).
+
+The repository defaults to CarlosChiva/documents-cli;
+override it with DOC_REPO=owner/name.
+"""
+
+pub const UNINSTALL_USAGE: str = """
+Usage: doc uninstall [--skill-dir <dir>]
+
+Remove the doc binary from DOC_INSTALL_DIR/doc (default $$HOME/.local/bin)
+and the doc agent skill from $$HOME/.agents/skills/doc/ and
+$$HOME/.claude/skills/doc/. Only SKILL.md is removed from each
+skill location, and a skill directory is removed only if it is
+then empty. User docs/, the repository, and other skills are
+never touched. Idempotent: missing files are not errors.
+
+  --skill-dir <dir>   Remove the skill from <dir> instead of the
+                      two default locations; overrides
+                      DOC_SKILL_DIR.
+  -h, --help          Show this help.
+
+Environment: DOC_INSTALL_DIR, DOC_SKILL_DIR, HOME.
+
+Exit 0 on success or when there is nothing to remove; exit 2 on
+usage errors (unknown flag, extra argument, missing or empty
+--skill-dir value, or --root); exit 4 when the home or install
+directory cannot be resolved, a removal fails, or doc or a
+SKILL.md is a directory.
+"""
+
+priv fn print_delegated_usage(name: str) -> () needs { std.sys.Stdio } {
+    if name == "check" {
+        let _ = out_usage(CHECK_USAGE)
+    } else if name == "update" {
+        let _ = out_usage(UPDATE_USAGE)
+    } else {
+        let _ = out_usage(UNINSTALL_USAGE)
+    }
+}
+
+/// Run `script` (a file name such as `doc-check.sh`) from
+/// directory `dir` as `sh <dir>/<script> <args>` with
+/// inherited streams and no timeout, propagating the
+/// child's exit code. A missing script, a spawn failure
+/// or termination by signal yields exit 1.
+priv fn run_script_in(dir: str, script: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let full = std.path.join(dir, script)
+    let exists = match try std.sys.Fs.exists(full) {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+    if !exists {
+        std.sys.Stdio.eprintln("doc: helper script not found: $full")
+        return 1
+    }
+    let cmd = std.sys.command("sh")
+    cmd.args.push(full.clone())
+    for arg in args {
+        cmd.args.push(arg.clone())
+    }
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    cmd.timeout_ns = 0
+    let output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("doc: cannot run helper script $full")
+            return 1
+        }
+    }
+    match output.status {
+        .Code { code } => code,
+        .Signal { .. } => 1,
+        .Unknown => 1,
+    }
+}
+
+/// Delegate `name` (`check`, `update` or `uninstall`) to
+/// its helper script, rejecting `--root` (before or after
+/// the subcommand) with exit 2 and answering `-h`/`--help`
+/// from the built-in usage text.
+priv fn run_delegated(name: str, args: Vec<str>, has_pre_root: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    if has_pre_root {
+        std.sys.Stdio.eprintln("doc $name: --root is not supported for $name")
+        return EXIT_USAGE
+    }
+    for arg in args {
+        if arg == "-h" || arg == "--help" {
+            print_delegated_usage(name)
+            return EXIT_OK
+        }
+        if arg == "--root" || arg.starts_with("--root=") {
+            std.sys.Stdio.eprintln("doc $name: --root is not supported for $name")
+            return EXIT_USAGE
+        }
+    }
+    let self_path = try {
+        std.sys.Process.self_path()?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("doc $name: cannot locate the doc binary")
+            return 1
+        }
+    }
+    match script_dir_for(self_path) {
+        .Ok(dir) => run_script_in(dir, "doc-$name.sh", args),
+        .Err(_) => {
+            std.sys.Stdio.eprintln("doc $name: cannot locate the directory of the doc binary")
+            1
+        },
+    }
+}
+
+/// The directory holding `self_path`, or `.Err` when the
+/// path has no parent directory. Delegation must never
+/// fall back to the working directory.
+priv fn script_dir_for(self_path: str) -> Result<str, ()> {
+    match try std.path.parent(self_path) {
+        .Ok(p) => if p.is_empty() { .Err(()) } else { .Ok(p) },
+        .Err(_) => .Err(()),
+    }
+}

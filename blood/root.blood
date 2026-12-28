@@ -1,0 +1,174 @@
+/// Docs-root resolution: explicit `--root`, then the nearest `docs/`
+/// at or above the current directory, then (for creation only) a
+/// fallback base — the nearest ancestor containing `.git`, else the
+/// CWD itself. Read resolution never creates anything.
+namespace doc.root
+
+/// Why a read resolution failed.
+@derive(std.Eq)
+pub enum RootError {
+    NoDocs,
+    RootNotExist { path: str },
+    RootNotDir { path: str },
+    Io { kind: std.sys.IoKind, path: str },
+}
+
+/// Human-readable message for `e`.
+priv fn message(e: RootError) -> str {
+    match e {
+        .NoDocs => "no docs/ directory found",
+        .RootNotExist { path } => "root does not exist: $path",
+        .RootNotDir { path } => "root is not a directory: $path",
+        .Io { path, .. } => "cannot resolve root: $path",
+    }
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(stat) => stat.kind is .Dir,
+        .Err(_) => false,
+    }
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn parent_or_none(dir: str) -> Option<str> {
+    match try std.path.parent(dir) {
+        .Ok(parent) => .Some(parent),
+        .Err(_) => .None,
+    }
+}
+
+priv fn is_docs_name(dir: str) -> bool {
+    dir == "docs" || dir.ends_with("/docs")
+}
+
+/// Nearest `docs/` directory at or above `cwd`, including `cwd`
+/// itself when it is named `docs`. A `docs` file does not count.
+pub fn find_docs(cwd: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = std.path.normalize(cwd)
+    loop {
+        if is_docs_name(dir) && is_dir(dir) {
+            return .Some(dir)
+        }
+        let candidate = std.path.join(dir, "docs")
+        if is_dir(candidate) {
+            return .Some(candidate)
+        }
+        match parent_or_none(dir) {
+            .Some(parent) => {
+                if parent == dir {
+                    return .None
+                }
+                dir = parent
+            },
+            .None => return .None,
+        }
+    }
+}
+
+/// Nearest ancestor of `cwd` (including `cwd`) containing a `.git`
+/// entry (directory or file), or `cwd` when there is none.
+pub fn find_git_base(cwd: str) -> str needs { std.sys.Fs } {
+    let start = std.path.normalize(cwd)
+    let dir = start.clone()
+    loop {
+        if exists(std.path.join(dir, ".git")) {
+            return dir.clone()
+        }
+        match parent_or_none(dir) {
+            .Some(parent) => {
+                if parent == dir {
+                    return start.clone()
+                }
+                dir = parent
+            },
+            .None => return start.clone(),
+        }
+    }
+}
+
+/// `explicit` resolved against `cwd` when relative and cleaned.
+/// An empty `explicit` returns the cleaned `cwd`.
+pub fn absolute(cwd: str, explicit: str) -> str {
+    if explicit.is_empty() {
+        return std.path.normalize(cwd)
+    }
+    if std.path.is_abs(explicit) {
+        return std.path.normalize(explicit)
+    }
+    std.path.normalize(std.path.join(cwd, explicit))
+}
+
+/// Resolve the root for a read operation. Never creates anything.
+priv fn resolve_read(cwd: str, explicit: str) -> Result<str, RootError> needs { std.sys.Fs } {
+    if !explicit.is_empty() {
+        let abs = absolute(cwd, explicit)
+        match try std.sys.Fs.stat(abs) {
+            .Ok(stat) => {
+                if stat.kind is .Dir {
+                    .Ok(abs)
+                } else {
+                    .Err(.RootNotDir { path: abs })
+                }
+            },
+            .Err(err) => {
+                if err.kind is .NotFound {
+                    .Err(.RootNotExist { path: abs })
+                } else {
+                    .Err(.Io { kind: err.kind, path: abs })
+                }
+            },
+        }
+    } else {
+        match find_docs(cwd) {
+            .Some(found) => .Ok(found),
+            .None => .Err(.NoDocs),
+        }
+    }
+}
+
+/// Resolve the root for a creation operation. Returns the root path
+/// without creating anything; the caller creates it. An
+/// already-existing `docs/` above `cwd` wins over the fallback base.
+pub fn resolve_create(cwd: str, explicit: str) -> str needs { std.sys.Fs } {
+    if !explicit.is_empty() {
+        return absolute(cwd, explicit)
+    }
+    match find_docs(cwd) {
+        .Some(found) => found,
+        .None => std.path.join(find_git_base(cwd), "docs"),
+    }
+}
+
+/// Dispatch on mode: `for_creation` selects the fallback behaviour.
+priv fn resolve(cwd: str, explicit: str, for_creation: bool) -> Result<str, RootError> needs { std.sys.Fs } {
+    if for_creation {
+        .Ok(resolve_create(cwd, explicit))
+    } else {
+        resolve_read(cwd, explicit)
+    }
+}
+
+/// Resolve the root for a read operation, reporting an exit-2
+/// error on stderr on failure. Never creates anything.
+pub fn resolve_read_root(cwd: str, explicit: str, has_explicit: bool) -> (str, u8) needs { std.sys.Fs, std.sys.Stdio } {
+    match resolve_read(cwd, if has_explicit { explicit } else { "" }) {
+        .Ok(resolved) => (resolved, 0),
+        .Err(err) => {
+            if err is .NoDocs {
+                std.sys.Stdio.eprintln("doc: ${message(err)}; run `doc init` to create one")
+            } else if err is .Io { .. } {
+                std.sys.Stdio.eprintln("doc: cannot resolve root: ${message(err)}")
+            } else {
+                std.sys.Stdio.eprintln("doc: ${message(err)}")
+            }
+            ("", 2)
+        },
+    }
+}

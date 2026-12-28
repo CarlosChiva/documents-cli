@@ -1,0 +1,256 @@
+/// `doc` command dispatch: global flags (`--root`, `--version`,
+/// help), subcommand dispatch, `init`, and the read commands
+/// (`outline`, `get`, `meta`). Other subcommands are still
+/// "unknown command" (exit 2) until their tasks land.
+namespace doc
+
+pub const EXIT_OK: u8 = 0
+pub const EXIT_USAGE: u8 = 2
+pub const EXIT_AMBIGUOUS: u8 = 3
+pub const EXIT_WRITE: u8 = 4
+
+pub const USAGE: str = """
+Usage: doc [--root <dir>] [--version] <command> [flags]
+
+Commands:
+  init     Create <base>/docs/ (idempotent)
+  outline  List the headings of a file
+  get      Print a heading's section or the whole file
+  meta     Print a file's frontmatter
+  search   Search .md files under the root
+  links    List links out of, or in to, a file
+  new      Create a new note
+  section  Edit or add a heading section
+  link     Add a link to a file
+  check    Check whether a newer release is available
+  update   Download and install the latest release
+  uninstall Remove the doc binary and skill (idempotent)
+  help     Show help
+
+Flags:
+  --root <dir>   Use <dir> as the docs root (before or after the subcommand)
+  --version      Print the version
+
+Exit codes: 0 ok, 2 usage/no match/no docs, 3 ambiguous, 4 conflict/write error
+"""
+
+pub const INIT_USAGE: str = """
+Usage: doc init [--root <dir>]
+
+Create <base>/docs/ if it does not exist. Idempotent and creates
+no files. Without --root, an existing docs/ above the current
+directory is reused; otherwise the base is the nearest ancestor
+with .git, else the current directory.
+"""
+
+/// Write to stdout, reporting failure as `false` instead of
+/// aborting the command (a broken pipe must not change the exit
+/// code the command already decided).
+priv fn out(text: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn err_out(text: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_err_bytes(text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Print a usage text, adding the trailing newline that
+/// Blood strips from raw string literals.
+priv fn out_usage(text: str) -> bool needs { std.sys.Stdio } {
+    let ok = out(text)
+    let _ = out("\n")
+    ok
+}
+
+/// `--root` occurrences peeled from `args` (last one wins), plus
+/// the remaining arguments.
+pub struct RootFlags {
+    pub value: str,
+    pub present: bool,
+    pub rest: Vec<str>,
+    pub ok: bool,
+}
+
+/// Extract `--root <dir>` and `--root=<dir>` from `args`.
+pub fn parse_root_flags(args: Vec<str>) -> RootFlags {
+    loop (i: u64 = 0, value: str = "", present: bool = false, rest: Vec<str> = Vec.new()) {
+        if i >= args.len() {
+            break RootFlags { value: value.clone(), present, rest: rest.clone(), ok: true }
+        }
+        let arg = args[i]
+        if arg == "--root" {
+            if i + 1 >= args.len() || args[i + 1].is_empty() {
+                break RootFlags { value: value.clone(), present, rest: rest.clone(), ok: false }
+            }
+            continue(i + 2, args[i + 1].clone(), true, rest.clone())
+        }
+        if arg.starts_with("--root=") {
+            let v = arg[7..].clone()
+            if v.is_empty() {
+                break RootFlags { value: value.clone(), present, rest: rest.clone(), ok: false }
+            }
+            continue(i + 1, v, true, rest.clone())
+        }
+        rest.push(arg.clone())
+        continue(i + 1, value.clone(), present, rest.clone())
+    }
+}
+
+pub fn run_help(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    if args.is_empty() {
+        out_usage(USAGE)
+        return EXIT_OK
+    }
+    if args.len() == 1 && args[0] == "init" {
+        out_usage(INIT_USAGE)
+        return EXIT_OK
+    }
+    if args.len() == 1 && (args[0] == "outline" || args[0] == "get" || args[0] == "meta" || args[0] == "search" || args[0] == "links") {
+        print_read_usage(args[0])
+        return EXIT_OK
+    }
+    if args.len() == 1 && (args[0] == "new" || args[0] == "section" || args[0] == "link") {
+        print_write_usage(if args[0] == "link" { "link add" } else { args[0] })
+        return EXIT_OK
+    }
+    if args.len() == 1 && (args[0] == "check" || args[0] == "update" || args[0] == "uninstall") {
+        print_delegated_usage(args[0])
+        return EXIT_OK
+    }
+    if args.len() == 1 {
+        std.sys.Stdio.eprintln("doc: unknown help topic \"${args[0]}\"")
+        return EXIT_USAGE
+    }
+    std.sys.Stdio.eprintln("doc: unknown help topic \"${std.text.join(args, " ")}\"")
+    EXIT_USAGE
+}
+
+priv fn run_init(rest: Vec<str>, pre_root: str, has_pre_root: bool, cwd: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let parsed = parse_root_flags(rest)
+    if !parsed.ok {
+        std.sys.Stdio.eprintln("doc init: --root requires a value")
+        return EXIT_USAGE
+    }
+    for arg in parsed.rest {
+        if arg == "-h" || arg == "--help" {
+            out_usage(INIT_USAGE)
+            return EXIT_OK
+        }
+    }
+    if !parsed.rest.is_empty() {
+        std.sys.Stdio.eprintln("doc init: unexpected argument \"${parsed.rest[0]}\"")
+        return EXIT_USAGE
+    }
+    let effective_root = if parsed.present { parsed.value } else { pre_root }
+    let resolved = doc.root.resolve_create(cwd, if parsed.present || has_pre_root { effective_root } else { "" })
+    try {
+        std.sys.Fs.make_dir_all(resolved)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("doc init: cannot create $resolved")
+            return EXIT_WRITE
+        },
+    }
+    match try std.sys.Fs.stat(resolved) {
+        .Ok(stat) => {
+            if stat.kind is .Dir {
+                out("initialized $resolved\n")
+                EXIT_OK
+            } else {
+                std.sys.Stdio.eprintln("doc init: $resolved is not a directory")
+                EXIT_WRITE
+            }
+        },
+        .Err(_) => {
+            std.sys.Stdio.eprintln("doc init: $resolved is not a directory")
+            EXIT_WRITE
+        },
+    }
+}
+
+/// Run the CLI as if invoked from `cwd`, with `args` after the
+/// program name. Returns the process exit code.
+pub fn run_with_cwd(args: Vec<str>, cwd: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let (index, pre_root, has_pre_root) = loop (i: u64 = 0, pre_root: str = "", has_pre_root: bool = false) {
+        if i >= args.len() {
+            err_out(USAGE)
+            err_out("\n")
+            return EXIT_USAGE
+        }
+        let arg = args[i]
+        if arg == "--root" {
+            if i + 1 >= args.len() || args[i + 1].is_empty() {
+                std.sys.Stdio.eprintln("doc: --root requires a value")
+                return EXIT_USAGE
+            }
+            continue(i + 2, args[i + 1].clone(), true)
+        }
+        if arg.starts_with("--root=") {
+            let v = arg[7..].clone()
+            if v.is_empty() {
+                std.sys.Stdio.eprintln("doc: --root requires a value")
+                return EXIT_USAGE
+            }
+            continue(i + 1, v, true)
+        }
+        if arg == "--version" {
+            out("doc ${doc.version.VERSION}\n")
+            return EXIT_OK
+        }
+        if arg == "-h" || arg == "--help" || arg == "help" {
+            return run_help(args.slice(i + 1, args.len()))
+        }
+        if arg.starts_with("-") {
+            std.sys.Stdio.eprintln("doc: unknown flag \"$arg\"")
+            return EXIT_USAGE
+        }
+        break (i, pre_root.clone(), has_pre_root)
+    }
+    let subcommand = args[index]
+    let rest = args.slice(index + 1, args.len())
+    match subcommand {
+        "help" => run_help(rest),
+        "init" => run_init(rest, pre_root, has_pre_root, cwd),
+        "outline" => run_outline(rest, pre_root, has_pre_root, cwd),
+        "get" => run_get(rest, pre_root, has_pre_root, cwd),
+        "meta" => run_meta_entry(rest, pre_root, has_pre_root, cwd),
+        "search" => run_search(rest, pre_root, has_pre_root, cwd),
+        "links" => run_links(rest, pre_root, has_pre_root, cwd),
+        "new" => run_new(rest, pre_root, has_pre_root, cwd),
+        "section" => run_section(rest, pre_root, has_pre_root, cwd),
+        "link" => run_link(rest, pre_root, has_pre_root, cwd),
+        "check" => run_delegated("check", rest, has_pre_root),
+        "update" => run_delegated("update", rest, has_pre_root),
+        "uninstall" => run_delegated("uninstall", rest, has_pre_root),
+        _ => {
+            std.sys.Stdio.eprintln("doc: unknown command \"$subcommand\"")
+            err_out(USAGE)
+            err_out("\n")
+            EXIT_USAGE
+        },
+    }
+}
+
+/// Program entry: the return value is the process exit status.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let args = std.os.args()
+    let cwd = try {
+        std.sys.Fs.resolve(".")?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("doc: cannot determine working directory")
+            return EXIT_USAGE
+        },
+    }
+    run_with_cwd(args, cwd)
+}

@@ -1,0 +1,842 @@
+/// Write commands (`new`, `section`, `section add`) and the
+/// helpers they share with `meta` (writing) and `link add`.
+/// Writes are atomic and verified (see `doc.write`).
+namespace doc
+
+priv const NEW_USAGE: str = """
+Usage: doc new <file> [--title <text>] [--tags <tag> ...] [--frontmatter <yaml>]
+                       [--body <text>] [--body-file <path>|-] [--dry-run]
+
+Create a new note (exit 4 if it exists). Frontmatter, when
+generated, lists title, then tags, then --frontmatter content.
+"""
+
+priv const SECTION_USAGE: str = """
+Usage: doc section <file> --heading <selector> --mode replace|append|delete
+                       [--level N] [--occurrence N] [--case-sensitive]
+                       [--body <text>] [--body-file <path>|-] [--dry-run]
+       doc section add <file> --heading <text> [--level N] [--parent <selector>]
+                       [--position before|after|end] [--create-parents]
+                       [--body <text>] [--body-file <path>|-] [--dry-run]
+
+Edit or add a heading section. replace keeps the heading line;
+append adds body at the section end.
+"""
+
+priv const LINK_ADD_USAGE: str = """
+Usage: doc link add <file> --target <target> [--alias <text>] [--embed]
+                       [--heading <selector>] [--position start|end]
+                       [--create-target] [--dry-run]
+
+Insert a [[target]] link (or ![[target]] with --embed) in a
+section or at the end of the file.
+"""
+
+priv const META_WRITE_USAGE: str = """
+Usage: doc meta <file> [--set key=value ...] [--unset key ...]
+                       [--add-tag <tag> ...] [--remove-tag <tag> ...] [--dry-run]
+       doc meta <file> [--format lines|json]
+
+Write flags edit the frontmatter in place, creating it when
+absent. Without write flags, meta prints the frontmatter.
+"""
+
+priv fn print_write_usage(cmd: str) -> () needs { std.sys.Stdio } {
+    if cmd == "new" {
+        let _ = out_usage(NEW_USAGE)
+    } else if cmd == "section" {
+        let _ = out_usage(SECTION_USAGE)
+    } else if cmd == "link add" {
+        let _ = out_usage(LINK_ADD_USAGE)
+    } else if cmd == "meta" {
+        let _ = out_usage(META_WRITE_USAGE)
+    }
+}
+
+/// Peel `--root` and handle `-h`/`--help`. Returns the remaining
+/// args and a code: 0 ok, 1 help printed, 2 bad `--root`.
+priv fn strip_root_help(cmd: str, args: Vec<str>) -> (Vec<str>, u8) needs { std.sys.Stdio } {
+    let parsed = parse_root_flags(args)
+    if !parsed.ok {
+        std.sys.Stdio.eprintln("doc $cmd: --root requires a value")
+        return (Vec.new(), EXIT_USAGE)
+    }
+    for arg in parsed.rest {
+        if arg == "-h" || arg == "--help" {
+            print_write_usage(cmd)
+            return (Vec.new(), 1)
+        }
+    }
+    (parsed.rest, 0)
+}
+
+/// Resolve the root for a write: like a read when `dry_run`
+/// (nothing is created), otherwise via the creation fallback
+/// and creating the root tree.
+priv fn resolve_write_root(cmd: str, cwd: str, pre_root: str, has_pre: bool, args: Vec<str>, dry_run: bool) -> (str, u8) needs { std.sys.Fs, std.sys.Stdio } {
+    let parsed = parse_root_flags(args)
+    if !parsed.ok {
+        std.sys.Stdio.eprintln("doc $cmd: --root requires a value")
+        return ("", EXIT_USAGE)
+    }
+    let pair = effective_root(pre_root, has_pre, parsed.value, parsed.present)
+    if dry_run {
+        return doc.root.resolve_read_root(cwd, pair.0, pair.1)
+    }
+    let resolved = doc.root.resolve_create(cwd, if pair.1 { pair.0 } else { "" })
+    match try std.sys.Fs.make_dir_all(resolved) {
+        .Ok(_) => (resolved, EXIT_OK),
+        .Err(_) => {
+            std.sys.Stdio.eprintln("doc $cmd: cannot create root $resolved")
+            ("", EXIT_WRITE)
+        }
+    }
+}
+
+priv fn normalize_display_path(file_arg: str) -> Option<str> {
+    if file_arg.is_empty() || std.path.is_abs(file_arg) {
+        return .None
+    }
+    let cleaned = std.path.normalize(file_arg)
+    if cleaned == "." || cleaned == ".." || cleaned.starts_with("../") {
+        return .None
+    }
+    let ext = ext_of(cleaned)
+    if ext.is_empty() {
+        return .Some("$cleaned.md")
+    }
+    if !is_md_name(cleaned) {
+        return .None
+    }
+    .Some(cleaned)
+}
+
+priv fn write_path_in_root(root_path: str, display: str) -> str {
+    std.path.join(root_path, display)
+}
+
+/// Write `new_content` to `full`, or print a unified diff when
+/// `dry_run`. Identical content prints "no changes" and writes
+/// nothing. Returns the exit code.
+priv fn apply_write(cmd: str, display: str, full: str, original: str, new_content: str, existed: bool, dry_run: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if existed && original == new_content {
+        out("no changes\n")
+        return EXIT_OK
+    }
+    if dry_run {
+        let diff = doc.write.unified_diff(display, original, new_content)
+        if diff.is_empty() {
+            out("no changes\n")
+        } else {
+            out(diff)
+        }
+        return EXIT_OK
+    }
+    if !doc.write.write_verified(full, new_content, original, existed) {
+        std.sys.Stdio.eprintln("doc $cmd: cannot write $display")
+        return EXIT_WRITE
+    }
+    EXIT_OK
+}
+
+priv fn load_existing_for_write(cmd: str, display: str, full: str) -> (str, u8) needs { std.sys.Fs, std.sys.Stdio } {
+    let raw = try {
+        std.sys.Fs.read_text(full)?
+    } catch {
+        std.sys.IoError { kind } => {
+            if kind is .NotFound {
+                std.sys.Stdio.eprintln("doc $cmd: file not found: $display")
+            } else {
+                std.sys.Stdio.eprintln("doc $cmd: cannot read $display")
+            }
+            return ("", EXIT_USAGE)
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("doc $cmd: cannot read $display")
+            return ("", EXIT_USAGE)
+        }
+    }
+    match try std.sys.Fs.stat(full) {
+        .Ok(stat) => {
+            if stat.kind is .Dir {
+                std.sys.Stdio.eprintln("doc $cmd: $display is a directory")
+                return ("", EXIT_USAGE)
+            }
+        }
+        .Err(_) => (),
+    }
+    (raw, EXIT_OK)
+}
+
+priv fn split_body_lines(body: str) -> Vec<str> {
+    if body.is_empty() {
+        return Vec.new()
+    }
+    let parts = body.split("\n")
+    let count = if !parts.is_empty() && parts[parts.len() - 1].is_empty() { parts.len() - 1 } else { parts.len() }
+    let lines: Vec<str> = Vec.new()
+    for i in 0..count {
+        let line = parts[i]
+        if line.ends_with("\r") && line.len() > 0 {
+            lines.push(line[0..line.len() - 1].clone())
+        } else {
+            lines.push(line.clone())
+        }
+    }
+    lines
+}
+
+priv fn trim_trailing_blank_lines(lines: Vec<str>) -> Vec<str> {
+    let kept: Vec<str> = Vec.new()
+    for line in lines {
+        kept.push(line.clone())
+    }
+    while !kept.is_empty() && trim_ws(kept[kept.len() - 1]).is_empty() {
+        let truncated: Vec<str> = Vec.new()
+        for i in 0..kept.len() - 1 {
+            truncated.push(kept[i].clone())
+        }
+        kept = truncated
+    }
+    kept
+}
+
+priv fn join_lines(lines: Vec<str>) -> str {
+    if lines.is_empty() {
+        return ""
+    }
+    let out = std.text.join(lines, "\n")
+    out.push("\n")
+    out
+}
+
+priv fn join_lines_preserving(original: str, lines: Vec<str>) -> str {
+    if lines.is_empty() {
+        return ""
+    }
+    let parsed = doc.markdown.parse(original)
+    let dominant = if !parsed.terminators.is_empty() && parsed.terminators[0] != "" {
+        parsed.terminators[0].clone()
+    } else {
+        "\n"
+    }
+    let has_trailing = !parsed.terminators.is_empty() && parsed.terminators[parsed.terminators.len() - 1] != ""
+    let out = ""
+    for i in 0..lines.len() {
+        out.push(lines[i])
+        if i == lines.len() - 1 {
+            if has_trailing {
+                out.push(dominant)
+            }
+        } else if i < parsed.terminators.len() && parsed.terminators[i] != "" {
+            out.push(parsed.terminators[i])
+        } else {
+            out.push(dominant)
+        }
+    }
+    out
+}
+
+priv fn read_all_stdin() -> str needs { std.sys.Stdio } fails { std.Malformed } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        match try std.sys.Stdio.read_in_max(mut buf, 8192) {
+            .Ok(n) => {
+                if n == 0 {
+                    break
+                }
+            }
+            .Err(_) => break,
+        }
+    }
+    buf.to_str()?
+}
+
+/// Extract `--body`/`--body-file`/`--dry-run` from `args` and
+/// read the body (file path, or `-` for stdin). Returns
+/// (body, has_body, dry_run, rest, ok).
+priv fn parse_body_flags(args: Vec<str>) -> (str, bool, bool, Vec<str>, bool) needs { std.sys.Fs, std.sys.Stdio } {
+    let body_pair = extract_string_flag(args, "body")
+    if !body_pair.3 {
+        std.sys.Stdio.eprintln("doc: --body requires a value")
+        return ("", false, false, Vec.new(), false)
+    }
+    let file_pair = extract_string_flag(body_pair.2, "body-file")
+    if !file_pair.3 {
+        std.sys.Stdio.eprintln("doc: --body-file requires a value")
+        return ("", false, false, Vec.new(), false)
+    }
+    let dry_pair = parse_bool_flag(file_pair.2, "dry-run")
+    if !dry_pair.2 {
+        std.sys.Stdio.eprintln("doc: --dry-run takes true or false")
+        return ("", false, false, Vec.new(), false)
+    }
+    if body_pair.1 && file_pair.1 {
+        std.sys.Stdio.eprintln("doc: --body and --body-file are mutually exclusive")
+        return ("", false, false, Vec.new(), false)
+    }
+    if body_pair.1 {
+        return (body_pair.0, true, dry_pair.0, dry_pair.1, true)
+    }
+    if file_pair.1 {
+        if file_pair.0 == "-" {
+            let text = try {
+                read_all_stdin()?
+            } catch {
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("doc: cannot read body from stdin")
+                    return ("", false, false, Vec.new(), false)
+                }
+            }
+            return (text, true, dry_pair.0, dry_pair.1, true)
+        }
+        let text = try {
+            std.sys.Fs.read_text(file_pair.0)?
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("doc: cannot read --body-file ${file_pair.0}")
+                return ("", false, false, Vec.new(), false)
+            }
+        }
+        return (text, true, dry_pair.0, dry_pair.1, true)
+    }
+    ("", false, dry_pair.0, dry_pair.1, true)
+}
+
+// --- new -------------------------------------------------------------------
+
+priv fn split_tag_list(value: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for part in value.split(",") {
+        let trimmed = trim_ws(part)
+        let stripped = if trimmed.starts_with("#") { trimmed[1..].clone() } else { trimmed.clone() }
+        if !stripped.is_empty() {
+            out.push(stripped)
+        }
+    }
+    out
+}
+
+priv fn trim_frontmatter_input(input: str) -> Vec<str> {
+    let lines = trim_trailing_blank_lines(split_body_lines(input))
+    let from: u64 = if !lines.is_empty() && trim_ws(lines[0]) == "---" { 1 } else { 0 }
+    let mut_lines: Vec<str> = Vec.new()
+    for i in from..lines.len() {
+        mut_lines.push(lines[i].clone())
+    }
+    if !mut_lines.is_empty() && trim_ws(mut_lines[mut_lines.len() - 1]) == "---" {
+        let truncated: Vec<str> = Vec.new()
+        for i in 0..mut_lines.len() - 1 {
+            truncated.push(mut_lines[i].clone())
+        }
+        return truncated
+    }
+    mut_lines
+}
+
+priv fn build_new_content(title: str, has_title: bool, tags: Vec<str>, frontmatter: str, has_frontmatter: bool, body: str) -> str {
+    let lines: Vec<str> = Vec.new()
+    if has_title || !tags.is_empty() || has_frontmatter {
+        lines.push("---")
+        if has_title {
+            let formatted = doc.markdown.format_frontmatter_scalar(.Str(title.clone()))
+            lines.push("title: $formatted")
+        }
+        if !tags.is_empty() {
+            lines.push("tags:")
+        }
+        for tag in tags {
+            let formatted = doc.markdown.format_frontmatter_scalar(.Str(tag.clone()))
+            lines.push("  - $formatted")
+        }
+        for line in trim_frontmatter_input(frontmatter) {
+            lines.push(line.clone())
+        }
+        lines.push("---")
+    }
+    let body_lines = trim_trailing_blank_lines(split_body_lines(body))
+    if !body_lines.is_empty() {
+        if !lines.is_empty() {
+            lines.push("")
+        }
+        for line in body_lines {
+            lines.push(line.clone())
+        }
+    }
+    join_lines(lines)
+}
+
+priv fn run_new(args: Vec<str>, pre_root: str, has_pre: bool, cwd: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let stripped = strip_root_help("new", args)
+    if stripped.1 == 1 {
+        return EXIT_OK
+    }
+    if stripped.1 != 0 {
+        return stripped.1
+    }
+    let body_flags = parse_body_flags(stripped.0)
+    if !body_flags.4 {
+        return EXIT_USAGE
+    }
+    let body = body_flags.0
+    let dry_run = body_flags.2
+    let remaining = body_flags.3
+    let title = ""
+    let has_title = false
+    let tags: Vec<str> = Vec.new()
+    let frontmatter = ""
+    let has_frontmatter = false
+    let positionals: Vec<str> = Vec.new()
+    let i = 0u64
+    while i < remaining.len() {
+        let arg = remaining[i]
+        if arg == "--title" {
+            if i + 1 >= remaining.len() {
+                std.sys.Stdio.eprintln("doc new: --title requires a value")
+                return EXIT_USAGE
+            }
+            title = remaining[i + 1].clone()
+            has_title = true
+            i += 2
+            continue
+        }
+        if arg.starts_with("--title=") {
+            title = arg[8..].clone()
+            has_title = true
+            i += 1
+            continue
+        }
+        if arg == "--tags" {
+            if i + 1 >= remaining.len() {
+                std.sys.Stdio.eprintln("doc new: --tags requires a value")
+                return EXIT_USAGE
+            }
+            for tag in split_tag_list(remaining[i + 1]) {
+                tags.push(tag.clone())
+            }
+            i += 2
+            continue
+        }
+        if arg.starts_with("--tags=") {
+            for tag in split_tag_list(arg[7..]) {
+                tags.push(tag.clone())
+            }
+            i += 1
+            continue
+        }
+        if arg == "--frontmatter" {
+            if i + 1 >= remaining.len() {
+                std.sys.Stdio.eprintln("doc new: --frontmatter requires a value")
+                return EXIT_USAGE
+            }
+            frontmatter = remaining[i + 1].clone()
+            has_frontmatter = true
+            i += 2
+            continue
+        }
+        if arg.starts_with("--frontmatter=") {
+            frontmatter = arg[14..].clone()
+            has_frontmatter = true
+            i += 1
+            continue
+        }
+        if arg.starts_with("-") {
+            std.sys.Stdio.eprintln("doc new: unknown flag \"$arg\"")
+            return EXIT_USAGE
+        }
+        positionals.push(arg.clone())
+        i += 1
+    }
+    if positionals.len() != 1 {
+        std.sys.Stdio.eprintln("doc new: expected exactly one <file> argument")
+        return EXIT_USAGE
+    }
+    let display = match normalize_display_path(positionals[0]) {
+        .Some(d) => d,
+        .None => {
+            std.sys.Stdio.eprintln("doc new: invalid file argument \"${positionals[0]}\"")
+            return EXIT_USAGE
+        }
+    }
+    let root = resolve_write_root("new", cwd, pre_root, has_pre, args, dry_run)
+    if root.1 != EXIT_OK {
+        return root.1
+    }
+    let full = write_path_in_root(root.0, display)
+    match try std.sys.Fs.lstat(full) {
+        .Ok(_) => {
+            std.sys.Stdio.eprintln("doc new: file already exists: $display")
+            return EXIT_WRITE
+        }
+        .Err(err) => {
+            if !(err.kind is .NotFound) {
+                std.sys.Stdio.eprintln("doc new: cannot stat $display")
+                return EXIT_WRITE
+            }
+        }
+    }
+    let content = build_new_content(title, has_title, tags, frontmatter, has_frontmatter, body)
+    apply_write("new", display, full, "", content, false, dry_run)
+}
+
+// --- section ---------------------------------------------------------------
+
+priv fn run_section(args: Vec<str>, pre_root: str, has_pre: bool, cwd: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let stripped = strip_root_help("section", args)
+    if stripped.1 == 1 {
+        return EXIT_OK
+    }
+    if stripped.1 != 0 {
+        return stripped.1
+    }
+    if !stripped.0.is_empty() && stripped.0[0] == "add" {
+        return run_section_add(stripped.0.slice(1, stripped.0.len()), args, pre_root, has_pre, cwd)
+    }
+    run_section_edit(stripped.0, args, pre_root, has_pre, cwd)
+}
+
+priv fn run_section_edit(args: Vec<str>, root_args: Vec<str>, pre_root: str, has_pre: bool, cwd: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let body_flags = parse_body_flags(args)
+    if !body_flags.4 {
+        return EXIT_USAGE
+    }
+    let body = body_flags.0
+    let has_body = body_flags.1
+    let dry_run = body_flags.2
+    let heading_pair = extract_string_flag(body_flags.3, "heading")
+    if !heading_pair.3 {
+        std.sys.Stdio.eprintln("doc section: --heading requires a non-empty value")
+        return EXIT_USAGE
+    }
+    let mode_pair = extract_string_flag(heading_pair.2, "mode")
+    if !mode_pair.3 {
+        std.sys.Stdio.eprintln("doc section: --mode requires a value")
+        return EXIT_USAGE
+    }
+    let level_pair = parse_u64_flag(mode_pair.2, "level", 1, 6)
+    if !level_pair.3 {
+        std.sys.Stdio.eprintln("doc section: --level must be an integer 1-6")
+        return EXIT_USAGE
+    }
+    let occurrence_pair = parse_u64_flag(level_pair.2, "occurrence", 1, 0)
+    if !occurrence_pair.3 {
+        std.sys.Stdio.eprintln("doc section: --occurrence must be a positive integer")
+        return EXIT_USAGE
+    }
+    let case_pair = parse_bool_flag(occurrence_pair.2, "case-sensitive")
+    if !case_pair.2 {
+        std.sys.Stdio.eprintln("doc section: --case-sensitive takes true or false")
+        return EXIT_USAGE
+    }
+    let rest = case_pair.1
+    if rest.len() != 1 || rest[0].starts_with("-") {
+        std.sys.Stdio.eprintln("doc section: expected exactly one <file> argument")
+        return EXIT_USAGE
+    }
+    if !heading_pair.1 {
+        std.sys.Stdio.eprintln("doc section: --heading is required")
+        return EXIT_USAGE
+    }
+    if mode_pair.0 != "replace" && mode_pair.0 != "append" && mode_pair.0 != "delete" {
+        std.sys.Stdio.eprintln("doc section: --mode must be replace, append or delete")
+        return EXIT_USAGE
+    }
+    if (mode_pair.0 == "replace" || mode_pair.0 == "append") && !has_body {
+        std.sys.Stdio.eprintln("doc section: --body, --body-file or stdin is required for replace/append")
+        return EXIT_USAGE
+    }
+    if mode_pair.0 == "delete" && has_body {
+        std.sys.Stdio.eprintln("doc section: --body is not valid with --mode delete")
+        return EXIT_USAGE
+    }
+    let display = match normalize_display_path(rest[0]) {
+        .Some(d) => d,
+        .None => {
+            std.sys.Stdio.eprintln("doc section: invalid file argument \"${rest[0]}\"")
+            return EXIT_USAGE
+        }
+    }
+    let root = resolve_write_root("section", cwd, pre_root, has_pre, root_args, dry_run)
+    if root.1 != EXIT_OK {
+        return root.1
+    }
+    let full = write_path_in_root(root.0, display)
+    let loaded = load_existing_for_write("section", display, full)
+    if loaded.1 != EXIT_OK {
+        return loaded.1
+    }
+    let document = doc.markdown.parse(loaded.0)
+    let section = match doc.markdown.document_find_section(document, heading_pair.0, doc.markdown.SelectorOptions {
+        level: level_pair.0,
+        occurrence: occurrence_pair.0,
+        case_sensitive: case_pair.0,
+    }) {
+        .Ok(s) => s,
+        .Err(err) => {
+            if err is .Ambiguous { .. } {
+                std.sys.Stdio.eprintln("doc section: ${ambiguous_message(err)}")
+                return EXIT_AMBIGUOUS
+            }
+            std.sys.Stdio.eprintln("doc section: ${selector_detail(err)}")
+            return EXIT_USAGE
+        }
+    }
+    let lines = document.lines.clone()
+    let new_lines = if mode_pair.0 == "replace" {
+        let out: Vec<str> = Vec.new()
+        for i in 0..section.start + 1 {
+            out.push(lines[i].clone())
+        }
+        for line in split_body_lines(body) {
+            out.push(line.clone())
+        }
+        for i in section.end..lines.len() {
+            out.push(lines[i].clone())
+        }
+        out
+    } else if mode_pair.0 == "append" {
+        append_section_body(lines, section, body)
+    } else {
+        let out: Vec<str> = Vec.new()
+        for i in 0..section.start {
+            out.push(lines[i].clone())
+        }
+        for i in section.end..lines.len() {
+            out.push(lines[i].clone())
+        }
+        out
+    }
+    apply_write("section", display, full, loaded.0, join_lines_preserving(loaded.0, new_lines), true, dry_run)
+}
+
+priv fn append_section_body(lines: Vec<str>, section: doc.markdown.Section, body: str) -> Vec<str> {
+    let existing_slice: Vec<str> = Vec.new()
+    for i in section.start + 1..section.end {
+        existing_slice.push(lines[i].clone())
+    }
+    let existing = trim_trailing_blank_lines(existing_slice)
+    let added = trim_trailing_blank_lines(split_body_lines(body))
+    let out: Vec<str> = Vec.new()
+    for i in 0..section.start + 1 {
+        out.push(lines[i].clone())
+    }
+    for line in existing {
+        out.push(line.clone())
+    }
+    if !existing.is_empty() && !added.is_empty() {
+        out.push("")
+    }
+    for line in added {
+        out.push(line.clone())
+    }
+    for i in section.end..lines.len() {
+        out.push(lines[i].clone())
+    }
+    out
+}
+
+priv fn heading_line(level: u64, text: str) -> Vec<str> {
+    let hashes = ""
+    for _ in 0..level {
+        hashes.push("#")
+    }
+    let out: Vec<str> = Vec.new()
+    let trimmed = trim_ws(text)
+    out.push("$hashes $trimmed")
+    out
+}
+
+priv fn insert_lines_at(lines: Vec<str>, idx: u64, heading: Vec<str>, body: str, has_body: bool) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for i in 0..idx {
+        out.push(lines[i].clone())
+    }
+    for line in heading {
+        out.push(line.clone())
+    }
+    if has_body {
+        for line in split_body_lines(body) {
+            out.push(line.clone())
+        }
+    }
+    for i in idx..lines.len() {
+        out.push(lines[i].clone())
+    }
+    out
+}
+
+priv fn split_selector_segments(selector: str) -> Option<Vec<str>> {
+    let segments: Vec<str> = Vec.new()
+    for part in selector.split("/") {
+        let segment = trim_ws(part)
+        if segment.is_empty() {
+            return .None
+        }
+        segments.push(segment)
+    }
+    .Some(segments)
+}
+
+priv fn run_section_add(args: Vec<str>, root_args: Vec<str>, pre_root: str, has_pre: bool, cwd: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let body_flags = parse_body_flags(args)
+    if !body_flags.4 {
+        return EXIT_USAGE
+    }
+    let body = body_flags.0
+    let has_body = body_flags.1
+    let dry_run = body_flags.2
+    let heading_pair = extract_string_flag(body_flags.3, "heading")
+    if !heading_pair.3 {
+        std.sys.Stdio.eprintln("doc section add: --heading requires a non-empty value")
+        return EXIT_USAGE
+    }
+    let parent_pair = extract_string_flag(heading_pair.2, "parent")
+    if !parent_pair.3 {
+        std.sys.Stdio.eprintln("doc section add: --parent requires a non-empty value")
+        return EXIT_USAGE
+    }
+    let position_pair = extract_string_flag(parent_pair.2, "position")
+    if !position_pair.3 {
+        std.sys.Stdio.eprintln("doc section add: --position requires a value")
+        return EXIT_USAGE
+    }
+    let level_pair = parse_u64_flag(position_pair.2, "level", 1, 6)
+    if !level_pair.3 {
+        std.sys.Stdio.eprintln("doc section add: --level must be an integer 1-6")
+        return EXIT_USAGE
+    }
+    let create_pair = parse_bool_flag(level_pair.2, "create-parents")
+    if !create_pair.2 {
+        std.sys.Stdio.eprintln("doc section add: --create-parents takes true or false")
+        return EXIT_USAGE
+    }
+    let rest = create_pair.1
+    if rest.len() != 1 || rest[0].starts_with("-") {
+        std.sys.Stdio.eprintln("doc section add: expected exactly one <file> argument")
+        return EXIT_USAGE
+    }
+    if !heading_pair.1 {
+        std.sys.Stdio.eprintln("doc section add: --heading is required")
+        return EXIT_USAGE
+    }
+    let position = if position_pair.0.is_empty() { "end" } else { position_pair.0 }
+    if position != "before" && position != "after" && position != "end" {
+        std.sys.Stdio.eprintln("doc section add: --position must be before, after or end")
+        return EXIT_USAGE
+    }
+    if (position == "before" || position == "after") && !parent_pair.1 {
+        std.sys.Stdio.eprintln("doc section add: --position $position requires --parent")
+        return EXIT_USAGE
+    }
+    let display = match normalize_display_path(rest[0]) {
+        .Some(d) => d,
+        .None => {
+            std.sys.Stdio.eprintln("doc section add: invalid file argument \"${rest[0]}\"")
+            return EXIT_USAGE
+        }
+    }
+    let root = resolve_write_root("section add", cwd, pre_root, has_pre, root_args, dry_run)
+    if root.1 != EXIT_OK {
+        return root.1
+    }
+    let full = write_path_in_root(root.0, display)
+    let loaded = load_existing_for_write("section add", display, full)
+    if loaded.1 != EXIT_OK {
+        return loaded.1
+    }
+    let document = doc.markdown.parse(loaded.0)
+    let lines = document.lines.clone()
+    let new_lines = if parent_pair.1 {
+        match insert_with_parent(lines, parent_pair.0, heading_pair.0, level_pair.0, position, has_body, body, create_pair.0) {
+            .Ok(ls) => ls,
+            .Err(code) => return code,
+        }
+    } else {
+        let level = if level_pair.0 == 0 { 2 } else { level_pair.0 }
+        insert_lines_at(lines, lines.len(), heading_line(level, heading_pair.0), body, has_body)
+    }
+    apply_write("section add", display, full, loaded.0, join_lines_preserving(loaded.0, new_lines), true, dry_run)
+}
+
+priv fn insert_with_parent(lines: Vec<str>, parent: str, heading: str, level: u64, position: str, has_body: bool, body: str, create_parents: bool) -> Result<Vec<str>, u8> needs { std.sys.Stdio } {
+    let segments = match split_selector_segments(parent) {
+        .Some(s) => s,
+        .None => {
+            std.sys.Stdio.eprintln("doc section add: invalid --parent selector \"$parent\"")
+            return .Err(EXIT_USAGE)
+        }
+    }
+    let mut_lines = lines.clone()
+    let attempt = 0u64
+    while attempt <= segments.len() {
+        let document = doc.markdown.parse(join_lines(mut_lines))
+        let full_selector = std.text.join(segments, "/")
+        match doc.markdown.document_find_section(document, full_selector, doc.markdown.SelectorOptions {}) {
+            .Ok(section) => {
+                let effective_level = if level == 0 {
+                    if section.heading.level + 1 > 6 {
+                        std.sys.Stdio.eprintln("doc section add: parent is at level 6; --level is required")
+                        return .Err(EXIT_USAGE)
+                    }
+                    section.heading.level + 1
+                } else {
+                    level
+                }
+                let idx = if position == "before" {
+                    section.start
+                } else if position == "after" {
+                    section.start + 1
+                } else {
+                    section.end
+                }
+                return .Ok(insert_lines_at(mut_lines, idx, heading_line(effective_level, heading), body, has_body))
+            }
+            .Err(err) => {
+                if err is .Ambiguous { .. } {
+                    std.sys.Stdio.eprintln("doc section add: ${ambiguous_message(err)}")
+                    return .Err(EXIT_AMBIGUOUS)
+                }
+                if !create_parents {
+                    std.sys.Stdio.eprintln("doc section add: ${selector_detail(err)}")
+                    return .Err(EXIT_USAGE)
+                }
+            }
+        }
+        // Create the longest missing prefix: the deepest existing
+        // prefix (or EOF) receives the next segment.
+        let created = false
+        let prefix_len = segments.len()
+        while prefix_len > 1 {
+            let ancestor: Option<doc.markdown.Section> = match doc.markdown.document_find_section(doc.markdown.parse(join_lines(mut_lines)), std.text.join(segments.slice(0, prefix_len - 1), "/"), doc.markdown.SelectorOptions {}) {
+                .Ok(s) => .Some(s),
+                .Err(err) => {
+                    if err is .Ambiguous { .. } {
+                        std.sys.Stdio.eprintln("doc section add: ${ambiguous_message(err)}")
+                        return .Err(EXIT_AMBIGUOUS)
+                    }
+                    .None
+                }
+            }
+            if ancestor is .Some(anc) {
+                let new_level = anc.heading.level + 1
+                if new_level > 6 {
+                    std.sys.Stdio.eprintln("doc section add: parent chain exceeds level 6")
+                    return .Err(EXIT_USAGE)
+                }
+                mut_lines = insert_lines_at(mut_lines, anc.end, heading_line(new_level, segments[prefix_len - 1]), "", false)
+                created = true
+                break
+            }
+            prefix_len -= 1
+        }
+        if !created {
+            // No existing ancestor: create the first segment at EOF.
+            mut_lines = insert_lines_at(mut_lines, mut_lines.len(), heading_line(1, segments[0]), "", false)
+            created = true
+        }
+        let _ = created
+        attempt += 1
+    }
+    std.sys.Stdio.eprintln("doc section add: cannot create parent chain \"$parent\"")
+    .Err(EXIT_USAGE)
+}

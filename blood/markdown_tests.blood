@@ -1,0 +1,418 @@
+/// Pure `str` tests for the Markdown parsing in `doc.markdown`.
+namespace doc.markdown
+
+priv fn find_entry(entries: Vec<FmEntry>, key: str) -> Option<FmValue> {
+    for i in 0..entries.len() {
+        if entries[i].key == key {
+            return .Some(entries[i].value.clone())
+        }
+    }
+    .None
+}
+
+priv fn fm_get(d: Document, key: str) -> Option<FmValue> {
+    match d.frontmatter {
+        .Some(fm) => {
+            match frontmatter_values(fm) {
+                .Ok(entries) => find_entry(entries, key),
+                .Err(_) => .None,
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn fm_values_ok(d: Document) -> bool {
+    match d.frontmatter {
+        .Some(fm) => match frontmatter_values(fm) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn fm_values_err(d: Document) -> bool {
+    !fm_values_ok(d)
+}
+
+priv fn is_not_found(result: Result<Heading, SelectorError>) -> bool {
+    match result {
+        .Ok(_) => false,
+        .Err(.NotFound { .. }) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn is_ambiguous(result: Result<Heading, SelectorError>) -> bool {
+    match result {
+        .Ok(_) => false,
+        .Err(.Ambiguous { .. }) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn is_invalid(result: Result<Heading, SelectorError>) -> bool {
+    match result {
+        .Ok(_) => false,
+        .Err(.Invalid { .. }) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn ok_line(result: Result<Heading, SelectorError>) -> Option<u64> {
+    match result {
+        .Ok(h) => .Some(h.line),
+        .Err(_) => .None,
+    }
+}
+
+test "frontmatter present" {
+    let doc = parse("---\ntitle: Hello\ntags:\n  - a\n  - b\n---\n# Head\nbody\n")
+    match doc.frontmatter {
+        .Some(fm) => {
+            assert fm.start_line == 1
+            assert fm.end_line == 6
+            assert fm.lines.len() == 4
+            assert fm.lines[0] == "title: Hello"
+            assert fm.lines[1] == "tags:"
+            assert fm.lines[2] == "  - a"
+            assert fm.lines[3] == "  - b"
+            assert fm.content == "title: Hello\ntags:\n  - a\n  - b"
+            assert fm.raw == "---\ntitle: Hello\ntags:\n  - a\n  - b\n---"
+        },
+        .None => assert false,
+    }
+    assert document_body_start(doc) == 6
+    assert doc.headings.len() == 1
+    assert doc.headings[0].text == "Head"
+    assert doc.headings[0].line == 7
+}
+
+test "frontmatter absent and empty block" {
+    let doc = parse("# Head\nbody\n")
+    assert doc.frontmatter is .None
+    assert document_body_start(doc) == 0
+    assert doc.headings.len() == 1
+    assert doc.headings[0].line == 1
+    let empty = parse("---\n---\n# Head\n")
+    match empty.frontmatter {
+        .Some(fm) => {
+            assert fm.end_line == 2
+            assert fm.lines.len() == 0
+        },
+        .None => assert false,
+    }
+}
+
+test "frontmatter unclosed and not on first line" {
+    let doc = parse("---\ntitle: x\n# Heading\nbody\n")
+    assert doc.frontmatter is .None
+    assert doc.headings.len() == 1
+    assert doc.headings[0].text == "Heading"
+    assert doc.headings[0].line == 3
+    let later = parse("\n---\n# Head\n---\n")
+    assert later.frontmatter is .None
+    assert later.headings.len() == 1
+    assert later.headings[0].line == 3
+}
+
+test "atx headings" {
+    let doc = parse("# One\n## Two ##\n### Three ###   \n#### Four#\n#NoSpace\n####### Seven\n##\n  ## Indented\n    ## Code\n")
+    assert doc.headings.len() == 6
+    assert doc.headings[0].line == 1 && doc.headings[0].level == 1 && doc.headings[0].text == "One"
+    assert doc.headings[1].line == 2 && doc.headings[1].level == 2 && doc.headings[1].text == "Two"
+    assert doc.headings[2].line == 3 && doc.headings[2].level == 3 && doc.headings[2].text == "Three"
+    assert doc.headings[3].line == 4 && doc.headings[3].level == 4 && doc.headings[3].text == "Four#"
+    assert doc.headings[4].line == 7 && doc.headings[4].level == 2 && doc.headings[4].text == ""
+    assert doc.headings[5].line == 8 && doc.headings[5].level == 2 && doc.headings[5].text == "Indented"
+}
+
+test "headings inside fences ignored" {
+    let doc = parse("# Real\n```go\n# Fake\n## Also fake\n```\n## After\n~~~\n# Tilde fake\n~~~\n# Real2\n```\n# Unclosed fake\n")
+    assert doc.headings.len() == 3
+    assert doc.headings[0].line == 1 && doc.headings[0].level == 1 && doc.headings[0].text == "Real"
+    assert doc.headings[1].line == 6 && doc.headings[1].level == 2 && doc.headings[1].text == "After"
+    assert doc.headings[2].line == 10 && doc.headings[2].level == 1 && doc.headings[2].text == "Real2"
+    let mixed = parse("~~~\n# fake\n```\n# still fake\n~~~~\n# Real\n````\n# fake2\n```\n# still fake2\n````\n# Real2\n")
+    assert mixed.headings.len() == 2
+    assert mixed.headings[0].text == "Real"
+    assert mixed.headings[1].text == "Real2"
+}
+
+test "headings inside comments ignored" {
+    let doc = parse("# Real\n%%\n# Hidden\n## Hidden2\n%%\n## Visible\n%% # Inline hidden %%\n# Visible2\n%% unclosed\n# Hidden3\n")
+    assert doc.headings.len() == 3
+    assert doc.headings[0].text == "Real"
+    assert doc.headings[1].text == "Visible"
+    assert doc.headings[2].text == "Visible2"
+    let fence_in_comment = parse("%%\n```\n%%\n# Real\n")
+    assert fence_in_comment.headings.len() == 1
+    assert fence_in_comment.headings[0].text == "Real"
+}
+
+test "split lines and terminators" {
+    let pair = split_lines_and_terminators("a\n")
+    assert pair.0.len() == 1 && pair.0[0] == "a" && pair.1[0] == "\n"
+    let pair2 = split_lines_and_terminators("a\n\n")
+    assert pair2.0.len() == 2 && pair2.0[1] == ""
+    let pair3 = split_lines_and_terminators("a\r\nb")
+    assert pair3.0.len() == 2 && pair3.0[0] == "a" && pair3.1[0] == "\r\n" && pair3.1[1] == ""
+    assert split_lines("").len() == 0
+    assert split_lines("x\ny") == ["x", "y"]
+}
+
+test "frontmatter values scalars and lists" {
+    let doc = parse("---\ntitle: Hello World\ndraft: true\npublished: false\ncount: 42\nratio: 3.14\nnegative: -5\nempty:\nnothing: null\ntags:\n  - alpha\n  - beta\n  - 7\nflow: [one, two, 3]\nquoted: \"He said \\\"hi\\\"\"\nsingle: 'it''s'\ndate: 2026-12-27\n---\n# Head\n")
+    assert fm_values_ok(doc)
+    assert fm_get(doc, "title") == .Some(.Str("Hello World"))
+    assert fm_get(doc, "draft") == .Some(.Bool(true))
+    assert fm_get(doc, "published") == .Some(.Bool(false))
+    assert fm_get(doc, "count") == .Some(.Int(42))
+    assert fm_get(doc, "ratio") == .Some(.Float(3.14))
+    assert fm_get(doc, "negative") == .Some(.Int(-5))
+    assert fm_get(doc, "empty") == .Some(.Null)
+    assert fm_get(doc, "nothing") == .Some(.Null)
+    assert fm_get(doc, "tags") == .Some(.List([.Str("alpha"), .Str("beta"), .Int(7)]))
+    assert fm_get(doc, "flow") == .Some(.List([.Str("one"), .Str("two"), .Int(3)]))
+    assert fm_get(doc, "quoted") == .Some(.Str("He said \"hi\""))
+    assert fm_get(doc, "single") == .Some(.Str("it's"))
+    assert fm_get(doc, "date") == .Some(.Str("2026-12-27"))
+}
+
+test "frontmatter values empty comments flow and bare dash" {
+    let doc = parse("---\n---\n# Head\n")
+    match doc.frontmatter {
+        .Some(fm) => {
+            match frontmatter_values(fm) {
+                .Ok(entries) => assert entries.len() == 0,
+                .Err(_) => assert false,
+            }
+        },
+        .None => assert false,
+    }
+    let commented = parse("---\n# a comment\n\ntitle: X # trailing\n---\n# Head\n")
+    assert fm_get(commented, "title") == .Some(.Str("X"))
+    let lists = parse("---\nflow: []\nitems:\n  -\n  - x\n---\n# H\n")
+    assert fm_get(lists, "flow") == .Some(.List([]))
+    assert fm_get(lists, "items") == .Some(.List([.Null, .Str("x")]))
+}
+
+test "frontmatter values errors" {
+    assert fm_values_err(parse("---\njust a line\n---\n# H\n"))
+    assert fm_values_err(parse("---\nauthor:\n  name: X\n---\n# H\n"))
+    assert fm_values_err(parse("---\nauthor: {name: X}\n---\n# H\n"))
+    assert fm_values_err(parse("---\nflow: [a, b\n---\n# H\n"))
+    assert fm_values_err(parse("---\nq: \"unterminated\n---\n# H\n"))
+}
+
+test "frontmatter duplicate keys keep last" {
+    let doc = parse("---\ntitle: First\ntitle: Second\n---\n# H\n")
+    match doc.frontmatter {
+        .Some(fm) => {
+            match frontmatter_values(fm) {
+                .Ok(entries) => {
+                    assert entries.len() == 1
+                    assert entries[0].key == "title"
+                    assert entries[0].value == .Str("Second")
+                },
+                .Err(_) => assert false,
+            }
+        },
+        .None => assert false,
+    }
+}
+
+test "parse frontmatter scalar" {
+    assert parse_frontmatter_scalar("42") == .Ok(.Int(42))
+    assert parse_frontmatter_scalar("[a, 2]") == .Ok(.List([.Str("a"), .Int(2)]))
+    assert parse_frontmatter_scalar("'it''s'") == .Ok(.Str("it's"))
+    assert parse_frontmatter_scalar("true") == .Ok(.Bool(true))
+}
+
+const nested_doc: str = "# A\na body\n## B\nb body\n### C\nc body\n## D\nd body\n# E\ne body\n"
+
+test "sections nested" {
+    let doc = parse(nested_doc)
+    match document_section_at(doc, 0) {
+        .Some(s) => {
+            assert s.start == 0 && s.end == 8
+            assert section_text(s, doc) == "# A\na body\n## B\nb body\n### C\nc body\n## D\nd body"
+        },
+        .None => assert false,
+    }
+    match document_section_at(doc, 1) {
+        .Some(s) => {
+            assert s.start == 2 && s.end == 6
+            assert section_text(s, doc) == "## B\nb body\n### C\nc body"
+        },
+        .None => assert false,
+    }
+    match document_section_at(doc, 2) {
+        .Some(s) => {
+            assert s.start == 4 && s.end == 6
+            assert section_text(s, doc) == "### C\nc body"
+        },
+        .None => assert false,
+    }
+    match document_section_at(doc, 3) {
+        .Some(s) => {
+            assert s.start == 6 && s.end == 8
+            assert section_text(s, doc) == "## D\nd body"
+        },
+        .None => assert false,
+    }
+    match document_section_at(doc, 4) {
+        .Some(s) => {
+            assert s.start == 8 && s.end == 10
+            assert section_text(s, doc) == "# E\ne body"
+        },
+        .None => assert false,
+    }
+}
+
+test "section by heading and bounds" {
+    let doc = parse(nested_doc)
+    let s = document_section(doc, doc.headings[2])
+    assert s.heading.text == "C"
+    assert section_start_line(s) == 5
+    assert section_end_line(s) == 6
+    assert section_body(s, doc) == "c body"
+    assert document_section_at(doc, doc.headings.len()) is .None
+    let unknown = document_section(doc, Heading { line: 999, level: 1, text: "?", raw: "" })
+    assert unknown.start == 0 && unknown.end == 0
+    let single = parse("# Only\n")
+    match document_section_at(single, 0) {
+        .Some(s2) => {
+            assert section_text(s2, single) == "# Only"
+            assert section_body(s2, single) == ""
+        },
+        .None => assert false,
+    }
+}
+
+const selector_doc: str = "# Alpha\nintro\n## Beta\nbeta body\n### Gamma\ngamma body\n## Beta\nsecond beta\n### Gamma\nsecond gamma\n# Delta\n## Beta\ndelta beta\n"
+
+test "selector chains" {
+    let doc = parse(selector_doc)
+    assert ok_line(document_find_heading(doc, "Alpha/Beta/Gamma", SelectorOptions { occurrence: 1 })) == .Some(5)
+    match document_find_heading(doc, "Alpha/Beta/Gamma", SelectorOptions { occurrence: 1 }) {
+        .Ok(h) => assert h.level == 3,
+        .Err(_) => assert false,
+    }
+    assert ok_line(document_find_heading(doc, "Delta/Beta", SelectorOptions {})) == .Some(12)
+    assert is_ambiguous(document_find_heading(doc, "Beta", SelectorOptions {}))
+    assert is_not_found(document_find_heading(doc, "Delta/Beta/Gamma", SelectorOptions {}))
+    assert is_not_found(document_find_heading(doc, "Alpha/Gamma", SelectorOptions {}))
+}
+
+test "selector case sensitivity" {
+    let doc = parse(selector_doc)
+    assert !is_not_found(document_find_heading(doc, "alpha/beta/gamma", SelectorOptions { occurrence: 1 }))
+    assert is_not_found(document_find_heading(doc, "alpha/beta/gamma", SelectorOptions { case_sensitive: true }))
+    assert !is_not_found(document_find_heading(doc, "Alpha/Beta/Gamma", SelectorOptions { case_sensitive: true, occurrence: 1 }))
+}
+
+test "selector level filter" {
+    let doc = parse(selector_doc)
+    assert ok_line(document_find_heading(doc, "Alpha/Beta", SelectorOptions { occurrence: 1 })) == .Some(3)
+    assert ok_line(document_find_heading(doc, "Alpha/Beta/Gamma", SelectorOptions { level: 3, occurrence: 1 })) == .Some(5)
+    assert is_not_found(document_find_heading(doc, "Alpha/Beta/Gamma", SelectorOptions { level: 2 }))
+    assert is_ambiguous(document_find_heading(doc, "Beta", SelectorOptions { level: 2 }))
+    assert is_not_found(document_find_heading(doc, "Beta", SelectorOptions { level: 3 }))
+}
+
+test "selector occurrence and ambiguity" {
+    let doc = parse(selector_doc)
+    match document_find_heading(doc, "Alpha/Beta", SelectorOptions {}) {
+        .Err(.Ambiguous { matches, .. }) => {
+            assert matches.len() == 2
+            assert matches[0].line == 3
+            assert matches[1].line == 7
+        },
+        _ => assert false,
+    }
+    assert ok_line(document_find_heading(doc, "Alpha/Beta", SelectorOptions { occurrence: 2 })) == .Some(7)
+    assert ok_line(document_find_heading(doc, "Alpha/Beta/Gamma", SelectorOptions { occurrence: 2 })) == .Some(9)
+    assert is_not_found(document_find_heading(doc, "Alpha/Beta", SelectorOptions { occurrence: 3 }))
+}
+
+test "selector invalid" {
+    let doc = parse(selector_doc)
+    assert is_invalid(document_find_heading(doc, "", SelectorOptions {}))
+    assert is_invalid(document_find_heading(doc, "  ", SelectorOptions {}))
+    assert is_invalid(document_find_heading(doc, "Alpha//Beta", SelectorOptions {}))
+    assert is_invalid(document_find_heading(doc, "/Alpha", SelectorOptions {}))
+    assert is_invalid(document_find_heading(doc, "Alpha/", SelectorOptions {}))
+    assert is_invalid(document_find_heading(doc, "Alpha", SelectorOptions { level: 7 }))
+    assert is_not_found(document_find_heading(doc, "Missing", SelectorOptions {}))
+}
+
+test "find section and resolve alias" {
+    let doc = parse(selector_doc)
+    match document_find_section(doc, "Alpha/Beta/Gamma", SelectorOptions { occurrence: 1 }) {
+        .Ok(s) => {
+            assert s.heading.text == "Gamma"
+            assert section_text(s, doc) == "### Gamma\ngamma body"
+        },
+        .Err(_) => assert false,
+    }
+    assert is_not_found(match document_find_section(doc, "Nope", SelectorOptions {}) {
+        .Ok(s) => .Ok(s.heading),
+        .Err(e) => .Err(e),
+    })
+    assert ok_line(document_resolve(doc, "Delta", SelectorOptions {})) == .Some(11)
+}
+
+test "parse links" {
+    let links = parse_links("See [[Note]] and ![[Image#Section|Alias]] and [[#^block1]] and [[Unclosed")
+    assert links.len() == 3
+    assert links[0].raw == "[[Note]]" && links[0].kind == "link" && links[0].target == "Note"
+    assert links[1].raw == "![[Image#Section|Alias]]" && links[1].kind == "embed"
+    assert links[1].target == "Image" && links[1].heading == "Section" && links[1].alias == "Alias"
+    assert links[2].raw == "[[#^block1]]" && links[2].target == "" && links[2].block == "block1"
+    let path = parse_links("[[a/b.md#H D|a]]")
+    assert path.len() == 1 && path[0].target == "a/b.md" && path[0].heading == "H D" && path[0].alias == "a"
+    assert parse_links("no links here").len() == 0
+}
+
+test "document links exclude hidden" {
+    let doc = parse("# H\n[[Real]]\n```\n[[Fenced]]\n```\n%%\n[[Hidden]]\n%%\n![[Emb]]\n")
+    let links = document_links(doc)
+    assert links.len() == 2
+    assert links[0].raw == "[[Real]]" && links[0].line == 2
+    assert links[1].kind == "embed" && links[1].line == 9
+}
+
+test "document tags" {
+    let doc = parse("---\ntitle: T\ntags:\n  - alpha\n  - a/b\n---\n# Heading\nBody #inline and #a-b_c #nested/deep\n%%\n#hidden\n%%\n")
+    let tags = document_tags(doc)
+    assert tags.len() == 5
+    assert tags[0].name == "alpha" && tags[0].line == 4
+    assert tags[1].name == "a/b" && tags[1].line == 5
+    assert tags[2].name == "inline" && tags[2].line == 8
+    assert tags[3].name == "a-b_c" && tags[3].line == 8
+    assert tags[4].name == "nested/deep" && tags[4].line == 8
+    let flow = parse("---\ntags: [one, two]\n---\n# H\n")
+    assert document_tags(flow).len() == 2 && document_tags(flow)[0].name == "one" && document_tags(flow)[0].line == 2
+    let scalar = parse("---\ntags: solo\n---\n# H\n")
+    assert document_tags(scalar).len() == 1 && document_tags(scalar)[0].name == "solo"
+    assert document_tags(parse("word#tag\n# Real\n")).len() == 0
+    let fenced = parse("visible #real\n```\n#in-fence\n```\n~~~\n#in-tilde\n~~~\n%%\n#in-comment\n%%\n")
+    assert document_tags(fenced).len() == 1 && document_tags(fenced)[0].name == "real" && document_tags(fenced)[0].line == 1
+}
+
+test "masks classify lines" {
+    let lines: Vec<str> = Vec.new()
+    lines.push("# H")
+    lines.push("```")
+    lines.push("# fenced")
+    lines.push("```")
+    lines.push("%%")
+    lines.push("# hidden")
+    lines.push("%%")
+    lines.push("visible")
+    let pair = masks(lines, 0)
+    assert pair.0 == [false, true, true, true, false, false, false, false]
+    assert pair.1 == [false, false, false, false, true, true, true, false]
+}

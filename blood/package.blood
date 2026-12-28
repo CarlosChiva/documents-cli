@@ -1,0 +1,6 @@
+Package {
+    name: "doc"
+    version: "0.1.0"
+    entry: "doc.main"
+    deps: [Dep { name: "regex", source: .Blood }]
+}

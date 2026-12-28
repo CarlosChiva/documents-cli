@@ -1,0 +1,656 @@
+/// `meta` (writing) and `link add`.
+namespace doc
+
+// --- meta (writing) ---------------------------------------------------------
+
+/// Dispatch `meta` to the writing form when write flags are
+/// present, and to the read form otherwise.
+priv fn run_meta_entry(args: Vec<str>, pre_root: str, has_pre: bool, cwd: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let parsed = parse_root_flags(args)
+    if parsed.ok {
+        for arg in parsed.rest {
+            if arg == "--set" || arg == "--unset" || arg == "--add-tag" || arg == "--remove-tag" ||
+                arg.starts_with("--set=") || arg.starts_with("--unset=") ||
+                arg.starts_with("--add-tag=") || arg.starts_with("--remove-tag=") {
+                return run_meta_write(args, pre_root, has_pre, cwd)
+            }
+        }
+    }
+    run_meta(args, pre_root, has_pre, cwd)
+}
+
+priv struct MetaOp {
+    pub kind: str,
+    pub key: str,
+    pub value: str,
+}
+
+priv fn flag_value(args: Vec<str>, i: u64, name: str) -> (str, u64, bool) {
+    let plain = "--$name"
+    if args[i] == plain {
+        if i + 1 >= args.len() {
+            return ("", i, false)
+        }
+        return (args[i + 1].clone(), i + 1, true)
+    }
+    let prefix = "--$name="
+    (args[i][prefix.len()..].clone(), i, true)
+}
+
+priv fn run_meta_write(args: Vec<str>, pre_root: str, has_pre: bool, cwd: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let stripped = strip_root_help("meta", args)
+    if stripped.1 == 1 {
+        return EXIT_OK
+    }
+    if stripped.1 != 0 {
+        return stripped.1
+    }
+    let ops: Vec<MetaOp> = Vec.new()
+    let positionals: Vec<str> = Vec.new()
+    let dry_run = false
+    let i = 0u64
+    while i < stripped.0.len() {
+        let arg = stripped.0[i]
+        if arg == "--dry-run" || arg.starts_with("--dry-run=") {
+            if arg == "--dry-run" {
+                dry_run = true
+                i += 1
+                continue
+            }
+            let raw = arg[10..].clone()
+            if raw == "true" {
+                dry_run = true
+            } else if raw == "false" {
+            } else {
+                std.sys.Stdio.eprintln("doc meta: --dry-run takes true or false")
+                return EXIT_USAGE
+            }
+            i += 1
+            continue
+        }
+        if arg == "--format" || arg.starts_with("--format=") {
+            std.sys.Stdio.eprintln("doc meta: --format cannot be combined with write flags")
+            return EXIT_USAGE
+        }
+        if arg == "--set" || arg.starts_with("--set=") {
+            let pair = flag_value(stripped.0, i, "set")
+            if !pair.2 {
+                std.sys.Stdio.eprintln("doc meta: --set requires key=value")
+                return EXIT_USAGE
+            }
+            let value = pair.0
+            let eq = first_index_of(value, "=")
+            if eq.is_none() || trim_ws(value[0..eq.unwrap_or(0)]).is_empty() {
+                std.sys.Stdio.eprintln("doc meta: --set requires key=value")
+                return EXIT_USAGE
+            }
+            let at = eq.unwrap_or(0)
+            ops.push(MetaOp { kind: "set", key: trim_ws(value[0..at]), value: value[at + 1..].clone() })
+            i = pair.1 + 1
+            continue
+        }
+        if arg == "--unset" || arg.starts_with("--unset=") {
+            let pair = flag_value(stripped.0, i, "unset")
+            if !pair.2 || trim_ws(pair.0).is_empty() {
+                std.sys.Stdio.eprintln("doc meta: --unset requires a key")
+                return EXIT_USAGE
+            }
+            ops.push(MetaOp { kind: "unset", key: trim_ws(pair.0), value: "" })
+            i = pair.1 + 1
+            continue
+        }
+        if arg == "--add-tag" || arg.starts_with("--add-tag=") {
+            let pair = flag_value(stripped.0, i, "add-tag")
+            if !pair.2 || trim_ws(strip_leading_hash(pair.0)).is_empty() {
+                std.sys.Stdio.eprintln("doc meta: --add-tag requires a tag")
+                return EXIT_USAGE
+            }
+            ops.push(MetaOp { kind: "add-tag", key: "", value: strip_leading_hash(pair.0) })
+            i = pair.1 + 1
+            continue
+        }
+        if arg == "--remove-tag" || arg.starts_with("--remove-tag=") {
+            let pair = flag_value(stripped.0, i, "remove-tag")
+            if !pair.2 || trim_ws(strip_leading_hash(pair.0)).is_empty() {
+                std.sys.Stdio.eprintln("doc meta: --remove-tag requires a tag")
+                return EXIT_USAGE
+            }
+            ops.push(MetaOp { kind: "remove-tag", key: "", value: strip_leading_hash(pair.0) })
+            i = pair.1 + 1
+            continue
+        }
+        if arg.starts_with("-") {
+            std.sys.Stdio.eprintln("doc meta: unknown flag \"$arg\"")
+            return EXIT_USAGE
+        }
+        positionals.push(arg.clone())
+        i += 1
+    }
+    if ops.is_empty() {
+        return run_meta(args, pre_root, has_pre, cwd)
+    }
+    if positionals.len() != 1 {
+        std.sys.Stdio.eprintln("doc meta: expected exactly one <file> argument")
+        return EXIT_USAGE
+    }
+    let display = match normalize_display_path(positionals[0]) {
+        .Some(d) => d,
+        .None => {
+            std.sys.Stdio.eprintln("doc meta: invalid file argument \"${positionals[0]}\"")
+            return EXIT_USAGE
+        }
+    }
+    let root = resolve_write_root("meta", cwd, pre_root, has_pre, args, dry_run)
+    if root.1 != EXIT_OK {
+        return root.1
+    }
+    let full = write_path_in_root(root.0, display)
+    let loaded = load_existing_for_write("meta", display, full)
+    if loaded.1 != EXIT_OK {
+        return loaded.1
+    }
+    let document = doc.markdown.parse(loaded.0)
+    let new_lines = match apply_meta_ops(document, ops) {
+        .Ok(ls) => ls,
+        .Err(detail) => {
+            std.sys.Stdio.eprintln("doc meta: $detail")
+            return EXIT_USAGE
+        }
+    }
+    apply_write("meta", display, full, loaded.0, join_lines_preserving(loaded.0, new_lines), true, dry_run)
+}
+
+priv fn first_index_of(s: str, needle: str) -> Option<u64> {
+    let i = 0u64
+    while i + needle.len() <= s.len() {
+        if s[i..i + needle.len()] == needle {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn strip_leading_hash(s: str) -> str {
+    let trimmed = trim_ws(s)
+    if trimmed.starts_with("#") {
+        trimmed[1..].clone()
+    } else {
+        trimmed
+    }
+}
+
+priv fn apply_meta_ops(document: doc.markdown.Document, ops: Vec<MetaOp>) -> Result<Vec<str>, str> {
+    let inner: Vec<str> = match document.frontmatter {
+        .Some(fm) => fm.lines.clone(),
+        .None => Vec.new(),
+    }
+    let mut_inner = inner
+    for op in ops {
+        if op.kind == "set" {
+            match doc.markdown.parse_frontmatter_scalar(op.value) {
+                .Ok(parsed) => mut_inner = set_frontmatter_key(mut_inner, op.key, parsed),
+                .Err(err) => return .Err(match err {
+                    .Bad { detail } => detail,
+                }),
+            }
+        } else if op.kind == "unset" {
+            mut_inner = unset_frontmatter_key(mut_inner, op.key)
+        } else if op.kind == "add-tag" {
+            mut_inner = add_frontmatter_tag(mut_inner, op.value)
+        } else if op.kind == "remove-tag" {
+            mut_inner = remove_frontmatter_tag(mut_inner, op.value)
+        }
+    }
+    match document.frontmatter {
+        .Some(fm) => {
+            let out: Vec<str> = Vec.new()
+            for i in 0..1 {
+                out.push(document.lines[i].clone())
+            }
+            for line in mut_inner {
+                out.push(line.clone())
+            }
+            for i in fm.end_line - 1..document.lines.len() {
+                out.push(document.lines[i].clone())
+            }
+            .Ok(out)
+        }
+        .None => {
+            let out: Vec<str> = Vec.new()
+            out.push("---")
+            for line in mut_inner {
+                out.push(line.clone())
+            }
+            out.push("---")
+            if !document.lines.is_empty() {
+                out.push("")
+                for line in document.lines {
+                    out.push(line.clone())
+                }
+            }
+            .Ok(out)
+        }
+    }
+}
+
+priv fn entry_range(lines: Vec<str>, key: str) -> Option<(u64, u64)> {
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.starts_with(" ") || line.starts_with("\t") {
+            continue
+        }
+        let colon = first_index_of(line, ":")
+        if colon.is_none() || colon.unwrap_or(0) == 0 {
+            continue
+        }
+        if trim_ws(line[0..colon.unwrap_or(0)]) != key {
+            continue
+        }
+        let mut_end = i + 1
+        while mut_end < lines.len() && (lines[mut_end].starts_with(" ") || lines[mut_end].starts_with("\t")) {
+            mut_end += 1
+        }
+        return .Some((i, mut_end))
+    }
+    .None
+}
+
+priv fn frontmatter_entry_lines(key: str, parsed: doc.markdown.FmValue) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    match parsed {
+        .List(items) => {
+            out.push("$key:")
+            for item in items {
+                let formatted = doc.markdown.format_frontmatter_scalar(item)
+                out.push("  - $formatted")
+            }
+        }
+        _ => {
+            let formatted = doc.markdown.format_frontmatter_scalar(parsed)
+            out.push("$key: $formatted")
+        }
+    }
+    out
+}
+
+priv fn set_frontmatter_key(lines: Vec<str>, key: str, parsed: doc.markdown.FmValue) -> Vec<str> {
+    let entry = frontmatter_entry_lines(key, parsed)
+    match entry_range(lines, key) {
+        .Some(pair) => {
+            let out: Vec<str> = Vec.new()
+            for i in 0..pair.0 {
+                out.push(lines[i].clone())
+            }
+            for line in entry {
+                out.push(line.clone())
+            }
+            for i in pair.1..lines.len() {
+                out.push(lines[i].clone())
+            }
+            out
+        }
+        .None => {
+            let out: Vec<str> = Vec.new()
+            for line in lines {
+                out.push(line.clone())
+            }
+            for line in entry {
+                out.push(line.clone())
+            }
+            out
+        }
+    }
+}
+
+priv fn unset_frontmatter_key(lines: Vec<str>, key: str) -> Vec<str> {
+    match entry_range(lines, key) {
+        .Some(pair) => {
+            let out: Vec<str> = Vec.new()
+            for i in 0..pair.0 {
+                out.push(lines[i].clone())
+            }
+            for i in pair.1..lines.len() {
+                out.push(lines[i].clone())
+            }
+            out
+        }
+        .None => lines.clone(),
+    }
+}
+
+priv fn tags_key(lines: Vec<str>) -> Option<(str, u64, u64)> {
+    for key in ["tags", "tag"] {
+        match entry_range(lines, key) {
+            .Some(pair) => return .Some((key.clone(), pair.0, pair.1)),
+            .None => (),
+        }
+    }
+    .None
+}
+
+priv fn existing_tag_names(lines: Vec<str>, start: u64, end: u64) -> Vec<str> {
+    let colon = first_index_of(lines[start], ":").unwrap_or(lines[start].len())
+    let value = trim_ws(lines[start][colon + 1..])
+    let names: Vec<str> = Vec.new()
+    if !value.is_empty() {
+        match doc.markdown.parse_frontmatter_scalar(value) {
+            .Ok(parsed) => {
+                match parsed {
+                    .Str(s) => {
+                        if !s.is_empty() {
+                            names.push(s)
+                        }
+                    }
+                    .List(items) => {
+                        for item in items {
+                            if item is .Str(s) && !s.is_empty() {
+                                names.push(s.clone())
+                            }
+                        }
+                    }
+                    _ => (),
+                }
+            }
+            .Err(_) => (),
+        }
+        return names
+    }
+    for k in start + 1..end {
+        let trimmed = trim_ws(lines[k])
+        let item = if trimmed.starts_with("-") { trim_ws(trimmed[1..]) } else { trimmed.clone() }
+        if !item.is_empty() {
+            match doc.markdown.parse_frontmatter_scalar(item) {
+                .Ok(parsed) => {
+                    if parsed is .Str(s) && !s.is_empty() {
+                        names.push(s.clone())
+                    }
+                }
+                .Err(_) => (),
+            }
+        }
+    }
+    names
+}
+
+priv fn tags_entry_lines(key: str, names: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    out.push("$key:")
+    for name in names {
+        let formatted = doc.markdown.format_frontmatter_scalar(.Str(name.clone()))
+        out.push("  - $formatted")
+    }
+    out
+}
+
+priv fn add_frontmatter_tag(lines: Vec<str>, tag: str) -> Vec<str> {
+    match tags_key(lines) {
+        .Some(pair) => {
+            let names = existing_tag_names(lines, pair.1, pair.2)
+            for name in names {
+                if std.text.lower(name) == std.text.lower(tag) {
+                    return lines.clone()
+                }
+            }
+            let extended: Vec<str> = Vec.new()
+            for name in names {
+                extended.push(name.clone())
+            }
+            extended.push(tag.clone())
+            let out: Vec<str> = Vec.new()
+            for i in 0..pair.1 {
+                out.push(lines[i].clone())
+            }
+            for line in tags_entry_lines(pair.0, extended) {
+                out.push(line.clone())
+            }
+            for i in pair.2..lines.len() {
+                out.push(lines[i].clone())
+            }
+            out
+        }
+        .None => {
+            let out: Vec<str> = Vec.new()
+            for line in lines {
+                out.push(line.clone())
+            }
+            let single: Vec<str> = Vec.new()
+            single.push(tag.clone())
+            for line in tags_entry_lines("tags", single) {
+                out.push(line.clone())
+            }
+            out
+        }
+    }
+}
+
+priv fn remove_frontmatter_tag(lines: Vec<str>, tag: str) -> Vec<str> {
+    match tags_key(lines) {
+        .Some(pair) => {
+            let kept: Vec<str> = Vec.new()
+            for name in existing_tag_names(lines, pair.1, pair.2) {
+                if std.text.lower(name) != std.text.lower(tag) {
+                    kept.push(name.clone())
+                }
+            }
+            let out: Vec<str> = Vec.new()
+            for i in 0..pair.1 {
+                out.push(lines[i].clone())
+            }
+            if !kept.is_empty() {
+                for line in tags_entry_lines(pair.0, kept) {
+                    out.push(line.clone())
+                }
+            }
+            for i in pair.2..lines.len() {
+                out.push(lines[i].clone())
+            }
+            out
+        }
+        .None => lines.clone(),
+    }
+}
+
+// --- link add ---------------------------------------------------------------
+
+priv fn run_link(args: Vec<str>, pre_root: str, has_pre: bool, cwd: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let stripped = strip_root_help("link add", args)
+    if stripped.1 == 1 {
+        return EXIT_OK
+    }
+    if stripped.1 != 0 {
+        return stripped.1
+    }
+    if stripped.0.is_empty() || stripped.0[0] != "add" {
+        std.sys.Stdio.eprintln("doc link: expected subcommand `add`")
+        print_write_usage("link add")
+        return EXIT_USAGE
+    }
+    run_link_add(stripped.0.slice(1, stripped.0.len()), args, pre_root, has_pre, cwd)
+}
+
+priv fn run_link_add(args: Vec<str>, root_args: Vec<str>, pre_root: str, has_pre: bool, cwd: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let target_pair = extract_string_flag(args, "target")
+    if !target_pair.3 {
+        std.sys.Stdio.eprintln("doc link add: --target requires a non-empty value")
+        return EXIT_USAGE
+    }
+    if !target_pair.1 {
+        std.sys.Stdio.eprintln("doc link add: --target is required")
+        return EXIT_USAGE
+    }
+    if link_target_escapes_root(target_pair.0) {
+        std.sys.Stdio.eprintln("doc link add: target \"${target_pair.0}\" escapes the root")
+        return EXIT_USAGE
+    }
+    let alias_pair = extract_string_flag(target_pair.2, "alias")
+    if !alias_pair.3 {
+        std.sys.Stdio.eprintln("doc link add: --alias requires a value")
+        return EXIT_USAGE
+    }
+    let heading_pair = extract_string_flag(alias_pair.2, "heading")
+    if !heading_pair.3 {
+        std.sys.Stdio.eprintln("doc link add: --heading requires a non-empty value")
+        return EXIT_USAGE
+    }
+    let position_pair = extract_string_flag(heading_pair.2, "position")
+    if !position_pair.3 {
+        std.sys.Stdio.eprintln("doc link add: --position requires a value")
+        return EXIT_USAGE
+    }
+    let embed_pair = parse_bool_flag(position_pair.2, "embed")
+    if !embed_pair.2 {
+        std.sys.Stdio.eprintln("doc link add: --embed takes true or false")
+        return EXIT_USAGE
+    }
+    let create_pair = parse_bool_flag(embed_pair.1, "create-target")
+    if !create_pair.2 {
+        std.sys.Stdio.eprintln("doc link add: --create-target takes true or false")
+        return EXIT_USAGE
+    }
+    let dry_pair = parse_bool_flag(create_pair.1, "dry-run")
+    if !dry_pair.2 {
+        std.sys.Stdio.eprintln("doc link add: --dry-run takes true or false")
+        return EXIT_USAGE
+    }
+    let position = if position_pair.0.is_empty() { "end" } else { position_pair.0 }
+    if position != "start" && position != "end" {
+        std.sys.Stdio.eprintln("doc link add: --position must be start or end")
+        return EXIT_USAGE
+    }
+    let rest = dry_pair.1
+    if rest.len() != 1 || rest[0].starts_with("-") {
+        std.sys.Stdio.eprintln("doc link add: expected exactly one <file> argument")
+        return EXIT_USAGE
+    }
+    let display = match normalize_display_path(rest[0]) {
+        .Some(d) => d,
+        .None => {
+            std.sys.Stdio.eprintln("doc link add: invalid file argument \"${rest[0]}\"")
+            return EXIT_USAGE
+        }
+    }
+    let root = resolve_write_root("link add", cwd, pre_root, has_pre, root_args, dry_pair.0)
+    if root.1 != EXIT_OK {
+        return root.1
+    }
+    let full = write_path_in_root(root.0, display)
+    let loaded = load_existing_for_write("link add", display, full)
+    if loaded.1 != EXIT_OK {
+        return loaded.1
+    }
+    let document = doc.markdown.parse(loaded.0)
+    let lines = document.lines.clone()
+    let insert_at = if heading_pair.1 {
+        let section = match doc.markdown.document_find_section(document, heading_pair.0, doc.markdown.SelectorOptions {}) {
+            .Ok(s) => s,
+            .Err(err) => {
+                if err is .Ambiguous { .. } {
+                    std.sys.Stdio.eprintln("doc link add: ${ambiguous_message(err)}")
+                    return EXIT_AMBIGUOUS
+                }
+                std.sys.Stdio.eprintln("doc link add: ${selector_detail(err)}")
+                return EXIT_USAGE
+            }
+        }
+        if position == "start" { section.start + 1 } else { section.end }
+    } else if position == "start" {
+        doc.markdown.document_body_start(document)
+    } else {
+        lines.len()
+    }
+    let link_text = build_link_text(target_pair.0, alias_pair.0, embed_pair.0)
+        let link_lines: Vec<str> = Vec.new()
+    link_lines.push(link_text)
+    let new_lines = insert_lines_at(lines, insert_at, link_lines, "", false)
+    let files = match walk_markdown_files(root.0) {
+        .Ok(listed) => listed,
+        .Err(_) => Vec.new(),
+    }
+    let resolved = resolve_link_target(target_pair.0, display, files)
+    let should_create = create_pair.0 && !dry_pair.0 && resolved.1 == "broken"
+    if resolved.1 != "resolved" {
+        std.sys.Stdio.eprintln("doc link add: warning: target \"${target_pair.0}\" does not resolve (${resolved.1})")
+    }
+    let code = apply_write("link add", display, full, loaded.0, join_lines_preserving(loaded.0, new_lines), true, dry_pair.0)
+    if code != EXIT_OK {
+        return code
+    }
+    if should_create {
+        return create_target_note(root.0, target_pair.0, files)
+    }
+    EXIT_OK
+}
+
+priv fn build_link_text(target: str, alias: str, embed: bool) -> str {
+    let text = if !alias.is_empty() && !target.contains("|") {
+        "$target|$alias"
+    } else {
+        target.clone()
+    }
+    if embed {
+        "![[$text]]"
+    } else {
+        "[[$text]]"
+    }
+}
+
+priv fn link_target_escapes_root(target: str) -> bool {
+    let part = target.clone()
+    let i = 0u64
+    while i < target.len() {
+        if target.byte(i) == 35 || target.byte(i) == 124 {
+            part = target[0..i].clone()
+            break
+        }
+        i += 1
+    }
+    let trimmed = trim_ws(part)
+    if trimmed.starts_with("/") {
+        return true
+    }
+    let cleaned = std.path.normalize(trimmed)
+    cleaned == ".." || cleaned.starts_with("../")
+}
+
+priv fn create_target_note(root_path: str, target: str, files: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if link_target_escapes_root(target) {
+        std.sys.Stdio.eprintln("doc link add: target \"$target\" escapes the root")
+        return EXIT_USAGE
+    }
+    let candidate = match normalize_link_path(link_path_part(target)) {
+        .Some(c) => c,
+        .None => {
+            std.sys.Stdio.eprintln("doc link add: cannot create target \"$target\"")
+            return EXIT_WRITE
+        }
+    }
+    if candidate == ".." || candidate.starts_with("../") {
+        std.sys.Stdio.eprintln("doc link add: target \"$target\" escapes the root")
+        return EXIT_USAGE
+    }
+    let basename_matches = 0u64
+    for f in files {
+        if std.text.lower(path_base(f)) == std.text.lower(path_base(candidate)) {
+            basename_matches += 1
+        }
+    }
+    if basename_matches > 0 {
+        std.sys.Stdio.eprintln("doc link add: target \"$target\" is ambiguous; not creating")
+        return EXIT_OK
+    }
+    let full = write_path_in_root(root_path, candidate)
+    match try std.sys.Fs.lstat(full) {
+        .Ok(_) => return EXIT_OK,
+        .Err(_) => (),
+    }
+    let base = path_base(candidate)
+    let ext_len = path_ext(candidate).len()
+    let title = if ext_len > 0 { base[0..base.len() - ext_len].clone() } else { base.clone() }
+    let content = "# $title\n"
+    if !doc.write.write_verified(full, content, "", false) {
+        std.sys.Stdio.eprintln("doc link add: cannot create target $candidate")
+        return EXIT_WRITE
+    }
+    EXIT_OK
+}
