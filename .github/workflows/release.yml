@@ -114,9 +114,12 @@ jobs:
             arch: arm64
             runner: ubuntu-24.04-arm
             target: ""
+          # macos-15 (arm64), not macos-latest: macos-latest pools
+          # queued >10 min without pickup in Dec 2026 runs; macOS 15
+          # is the minimum Blood supports on Apple Silicon.
           - os: darwin
             arch: arm64
-            runner: macos-latest
+            runner: macos-15
             target: ""
           # darwin/amd64 intentionally NOT in this matrix: Intel
           # (macos-13/macos-14-intel) runners are retired, so it
