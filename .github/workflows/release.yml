@@ -4,12 +4,20 @@ name: Release
   push:
     branches: [main]
 
+env:
+  BLOOD_VERSION: "0.0.25"
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   prepare:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       version: ${{ steps.version.outputs.version }}
       exists: ${{ steps.tag.outputs.exists }}
@@ -18,6 +26,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          fetch-tags: true
 
       - name: Extract version
         id: version
@@ -44,10 +53,55 @@ jobs:
             echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
 
+  test:
+    needs: [prepare]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      # The official installer installs a shim at
+      # $HOME/.blood/bin/blood (not $HOME/.local/bin), so that
+      # directory is added to PATH for the following steps.
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          curl -fsSL "https://github.com/anomalyco/blood/raw/v${BLOOD_VERSION}/tools/install/install.sh" -o /tmp/blood-install.sh
+          sh /tmp/blood-install.sh --version "${BLOOD_VERSION}"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Verify Blood version
+        run: |
+          version_output="$(blood --version)"
+          echo "$version_output"
+          case "$version_output" in
+            *"$BLOOD_VERSION"*) ;;
+            *) echo "::error::expected blood $BLOOD_VERSION, got: $version_output"; exit 1 ;;
+          esac
+
+      - name: Generate version
+        run: ./scripts/gen-version.sh
+
+      - name: Fetch dependencies
+        working-directory: blood
+        run: blood pkg fetch
+
+      - name: Test
+        working-directory: blood
+        run: blood test
+
+      - name: Check
+        working-directory: blood
+        run: blood check
+
   build:
-    needs: prepare
+    needs: [prepare, test]
     if: needs.prepare.outputs.exists != 'true'
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -76,15 +130,25 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          fetch-tags: true
 
       # The official installer installs a shim at
       # $HOME/.blood/bin/blood (not $HOME/.local/bin), so that
       # directory is added to PATH for the following steps.
-      - name: Install Blood 0.0.23
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
         run: |
-          curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh -o /tmp/blood-install.sh
-          sh /tmp/blood-install.sh --version 0.0.23
+          curl -fsSL "https://github.com/anomalyco/blood/raw/v${BLOOD_VERSION}/tools/install/install.sh" -o /tmp/blood-install.sh
+          sh /tmp/blood-install.sh --version "${BLOOD_VERSION}"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Verify Blood version
+        run: |
+          version_output="$(blood --version)"
+          echo "$version_output"
+          case "$version_output" in
+            *"$BLOOD_VERSION"*) ;;
+            *) echo "::error::expected blood $BLOOD_VERSION, got: $version_output"; exit 1 ;;
+          esac
 
       - name: Generate version
         run: ./scripts/gen-version.sh
@@ -142,14 +206,18 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [prepare, build]
+    needs: [prepare, test, build]
     if: needs.prepare.outputs.exists != 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          fetch-tags: true
 
       - name: Download build artifacts
         uses: actions/download-artifact@v4

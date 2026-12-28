@@ -77,8 +77,16 @@ if ! command -v git >/dev/null 2>&1; then
     exit 1
 fi
 if ! command -v blood >/dev/null 2>&1; then
-    echo "update.sh: blood is not installed (required to build doc)" >&2
-    exit 1
+    if [ -x "$HOME/.blood/bin/blood" ]; then
+        # The Blood installer puts its shim at $HOME/.blood/bin and
+        # only prints the export for the user to add manually, so
+        # fall back to it for this script instead of failing.
+        PATH="$HOME/.blood/bin:$PATH"
+        export PATH
+    else
+        echo 'update.sh: blood is not installed (required to build doc): not found in PATH nor at $HOME/.blood/bin' >&2
+        exit 1
+    fi
 fi
 if ! git -C "$SCRIPT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     echo "update.sh: not a Git work tree (downloaded archives cannot be updated)" >&2

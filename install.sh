@@ -76,8 +76,16 @@ while [ $# -gt 0 ]; do
 done
 
 if ! command -v blood >/dev/null 2>&1; then
-    echo "install.sh: blood is not installed (required to build doc)" >&2
-    exit 1
+    if [ -x "$HOME/.blood/bin/blood" ]; then
+        # The Blood installer puts its shim at $HOME/.blood/bin and
+        # only prints the export for the user to add manually, so
+        # fall back to it for this script instead of failing.
+        PATH="$HOME/.blood/bin:$PATH"
+        export PATH
+    else
+        echo 'install.sh: blood is not installed (required to build doc): not found in PATH nor at $HOME/.blood/bin' >&2
+        exit 1
+    fi
 fi
 if [ ! -f "$SKILL_SOURCE" ]; then
     echo "install.sh: skill source not found: $SKILL_SOURCE" >&2
@@ -129,6 +137,20 @@ done
 mkdir -p "$SKILL_DIR"
 cp -f "$SKILL_SOURCE" "$SKILL_DIR/SKILL.md"
 
+if ! "$INSTALL_DIR/doc" --version; then
+    echo "install.sh: verification failed: $INSTALL_DIR/doc --version" >&2
+    exit 1
+fi
+
 echo "Installed doc to $INSTALL_DIR/doc"
 echo "Installed doc helper scripts to $INSTALL_DIR"
 echo "Installed doc skill to $SKILL_DIR/SKILL.md"
+
+case ":${PATH:-}:" in
+    *":$INSTALL_DIR":*)
+        ;;
+    *)
+        echo "install.sh: warning: $INSTALL_DIR is not in your PATH"
+        echo "export PATH=\"$INSTALL_DIR:\$PATH\""
+        ;;
+esac

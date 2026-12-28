@@ -55,10 +55,19 @@ dependencies beyond the binary itself.
 ```sh
 git clone git@github.com:CarlosChiva/documents-cli.git
 cd documents-cli
+export PATH="$HOME/.blood/bin:$PATH"   # Blood installer location
 ./install.sh
 export PATH="$HOME/.local/bin:$PATH"
 doc --version          # doc 0.1.0
 ```
+
+Add `$HOME/.blood/bin` to `PATH` first (the Blood installer
+only prints this export for you to add manually), then run
+`./install.sh`, then add the install directory
+(`$HOME/.local/bin` by default) to `PATH`. `install.sh` falls
+back to `$HOME/.blood/bin/blood` if `blood` is not on `PATH`,
+and warns with the exact `export` line if the install directory
+is not on `PATH` yet.
 
 Then, in any project that has (or should have) a `docs/` tree:
 
@@ -71,9 +80,14 @@ doc get guide --heading Guide/Install
 
 ## Requirements
 
-- **Blood** (with Clang 16+) — `install.sh`
-  checks for `blood` and exits with code `1` if it is
-  missing.
+- **Blood** (with Clang 16+) — the official Blood installer
+  puts its shim at `$HOME/.blood/bin/blood` and only prints
+  `export PATH="$HOME/.blood/bin:$PATH"` for you to add
+  manually, so add `$HOME/.blood/bin` to `PATH` first.
+  `install.sh` and `update.sh` fall back to
+  `$HOME/.blood/bin/blood` if `blood` is not on `PATH`, and
+  exit with code `1` only if it is found neither on `PATH` nor
+  at `$HOME/.blood/bin`.
 - **git** — to clone the repository and to update it with
   `update.sh`; not needed to build or install from a downloaded
   archive.
@@ -110,13 +124,27 @@ extracted directory. git is not needed from an archive.
 
 ### Install
 
+In order: add `$HOME/.blood/bin` to `PATH` first, then run
+`./install.sh`, then add the install directory to `PATH`:
+
 ```sh
+export PATH="$HOME/.blood/bin:$PATH"
 ./install.sh
 ```
 
+`install.sh` falls back to `$HOME/.blood/bin/blood` if
+`blood` is not on `PATH` (for example, if you have not added
+it yet), so the first step is not strictly required — but add
+it anyway so `blood` is available in your shell afterwards.
+
 This builds the binary and installs it to
 `${DOC_INSTALL_DIR:-$HOME/.local/bin}/doc`, and installs the
-agent skill (see below) to `$HOME/.agents/skills/doc/`.
+agent skill (see below) to `$HOME/.agents/skills/doc/`. It
+then verifies the installed binary with
+`"$INSTALL_DIR/doc" --version`. If the install directory is
+not in your current `PATH`, it also warns and prints the
+exact `export` line to run — a script cannot modify your
+parent shell's `PATH`.
 
 Make sure the install directory is on your `PATH` (for example,
 in `~/.bashrc` or `~/.zshrc`):

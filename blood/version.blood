@@ -2,4 +2,4 @@
 /// Do not edit by hand; run scripts/gen-version.sh instead.
 namespace doc.version
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.1.1"
