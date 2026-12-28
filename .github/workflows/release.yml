@@ -69,7 +69,7 @@ jobs:
       # directory is added to PATH for the following steps.
       - name: Install Blood ${{ env.BLOOD_VERSION }}
         run: |
-          curl -fsSL "https://github.com/anomalyco/blood/raw/v${BLOOD_VERSION}/tools/install/install.sh" -o /tmp/blood-install.sh
+          curl -fsSL --retry 5 --retry-delay 5 --retry-max-time 90 --retry-all-errors "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" -o /tmp/blood-install.sh
           sh /tmp/blood-install.sh --version "${BLOOD_VERSION}"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
@@ -78,7 +78,7 @@ jobs:
           version_output="$(blood --version)"
           echo "$version_output"
           case "$version_output" in
-            *"$BLOOD_VERSION"*) ;;
+            "blood $BLOOD_VERSION "*|"blood $BLOOD_VERSION") ;;
             *) echo "::error::expected blood $BLOOD_VERSION, got: $version_output"; exit 1 ;;
           esac
 
@@ -137,7 +137,7 @@ jobs:
       # directory is added to PATH for the following steps.
       - name: Install Blood ${{ env.BLOOD_VERSION }}
         run: |
-          curl -fsSL "https://github.com/anomalyco/blood/raw/v${BLOOD_VERSION}/tools/install/install.sh" -o /tmp/blood-install.sh
+          curl -fsSL --retry 5 --retry-delay 5 --retry-max-time 90 --retry-all-errors "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" -o /tmp/blood-install.sh
           sh /tmp/blood-install.sh --version "${BLOOD_VERSION}"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
@@ -146,7 +146,7 @@ jobs:
           version_output="$(blood --version)"
           echo "$version_output"
           case "$version_output" in
-            *"$BLOOD_VERSION"*) ;;
+            "blood $BLOOD_VERSION "*|"blood $BLOOD_VERSION") ;;
             *) echo "::error::expected blood $BLOOD_VERSION, got: $version_output"; exit 1 ;;
           esac
 
