@@ -1,6 +1,6 @@
 # doc — CLI for Obsidian-style Markdown documentation
 
-`doc` (version `0.1.2`) is a small Blood command-line tool for
+`doc` (version `0.1.3`) is a small Blood command-line tool for
 working with plain Markdown documentation in a repository's
 `docs/` directory. It reads only what you need — outlines,
 search hits, and single sections — and edits sections and
@@ -58,7 +58,7 @@ cd documents-cli
 export PATH="$HOME/.blood/bin:$PATH"   # Blood installer location
 ./install.sh
 export PATH="$HOME/.local/bin:$PATH"
-doc --version          # doc 0.1.2
+doc --version          # doc 0.1.3
 ```
 
 Add `$HOME/.blood/bin` to `PATH` first (the Blood installer
@@ -156,7 +156,7 @@ export PATH="$HOME/.local/bin:$PATH"
 Verify the installation:
 
 ```sh
-doc --version          # doc 0.1.2
+doc --version          # doc 0.1.3
 doc help
 ```
 
@@ -329,7 +329,7 @@ Re-running `install.sh` overwrites the skill. Do not edit
 
 ```sh
 export PATH="$HOME/.local/bin:$PATH"   # or $DOC_INSTALL_DIR
-doc --version                          # must print: doc 0.1.2
+doc --version                          # must print: doc 0.1.3
 doc help
 ```
 

@@ -13,7 +13,7 @@
 #
 # Environment: DOC_API_BASE (default https://api.github.com),
 # DOC_REPO (default CarlosChiva/documents-cli), DOC_VERSION
-# (default: the sibling doc binary's --version, else 0.1.2).
+# (default: the sibling doc binary's --version, else 0.1.3).
 
 usage() {
     cat <<'EOF'
@@ -109,7 +109,7 @@ else
         esac
     fi
     if [ -z "$LOCAL" ]; then
-        LOCAL="0.1.2"
+        LOCAL="0.1.3"
     fi
 fi
 

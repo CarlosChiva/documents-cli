@@ -134,7 +134,7 @@ elif [ -n "$SELF_DIR" ] && [ -x "$SELF_DIR/doc" ]; then
     esac
 fi
 if [ -z "$LOCAL" ]; then
-    LOCAL="0.1.2"
+    LOCAL="0.1.3"
 fi
 
 if ! command -v curl >/dev/null 2>&1; then
@@ -232,29 +232,54 @@ esac
 ASSET="doc_${REMOTE}_${OS}_${ARCH}"
 
 # asset_url NAME: browser_download_url of the asset named NAME,
-# or empty when the release has no such asset. The i-th
-# "name" and the i-th "browser_download_url" in the release
-# JSON belong to the same asset, so pairing by occurrence
-# order works whether the API puts browser_download_url
-# before or after name, in pretty-printed or compact JSON.
+# or empty when the release has no such asset. Only "name" and
+# "browser_download_url" tokens inside the "assets" array are
+# collected: the scan enters the gate on "assets" and stops at
+# "tarball_url", so the top-level release "name" (e.g.
+# "v0.1.3") cannot shift the pairing. Within the array, the
+# i-th "name" and the i-th "browser_download_url" belong to
+# the same asset, so pairing by occurrence order works whether
+# the API puts browser_download_url before or after name, in
+# pretty-printed or compact JSON.
 asset_url() {
     printf '%s' "$response" | awk -v want="$1" '
         {
             rest = $0
-            while (match(rest, /"name"[[:space:]]*:[[:space:]]*"[^"]*"/)) {
-                tok = substr(rest, RSTART, RLENGTH)
-                sub(/^[^"]*"name"[[:space:]]*:[[:space:]]*"/, "", tok)
-                sub(/".*$/, "", tok)
-                names[n++] = tok
-                rest = substr(rest, RSTART + RLENGTH)
-            }
-            rest = $0
-            while (match(rest, /"browser_download_url"[[:space:]]*:[[:space:]]*"[^"]*"/)) {
-                tok = substr(rest, RSTART, RLENGTH)
-                sub(/^[^"]*"browser_download_url"[[:space:]]*:[[:space:]]*"/, "", tok)
-                sub(/".*$/, "", tok)
-                urls[u++] = tok
-                rest = substr(rest, RSTART + RLENGTH)
+            while (match(rest, /"assets"[[:space:]]*:|"tarball_url"[[:space:]]*:|"name"[[:space:]]*:|"browser_download_url"[[:space:]]*:/)) {
+                key = substr(rest, RSTART, RLENGTH)
+                if (index(key, "\"assets\"") == 1) {
+                    in_assets = 1
+                    rest = substr(rest, RSTART + RLENGTH)
+                    continue
+                }
+                if (index(key, "\"tarball_url\"") == 1) {
+                    in_assets = 0
+                    break
+                }
+                if (!in_assets) {
+                    rest = substr(rest, RSTART + RLENGTH)
+                    continue
+                }
+                start = RSTART
+                if (index(key, "\"name\"") == 1) {
+                    if (!match(substr(rest, start), /"name"[[:space:]]*:[[:space:]]*"[^"]*"/)) {
+                        break
+                    }
+                    tok = substr(rest, start, RLENGTH)
+                    sub(/^[^"]*"name"[[:space:]]*:[[:space:]]*"/, "", tok)
+                    sub(/".*$/, "", tok)
+                    names[n++] = tok
+                    rest = substr(rest, start + RLENGTH)
+                } else {
+                    if (!match(substr(rest, start), /"browser_download_url"[[:space:]]*:[[:space:]]*"[^"]*"/)) {
+                        break
+                    }
+                    tok = substr(rest, start, RLENGTH)
+                    sub(/^[^"]*"browser_download_url"[[:space:]]*:[[:space:]]*"/, "", tok)
+                    sub(/".*$/, "", tok)
+                    urls[u++] = tok
+                    rest = substr(rest, start + RLENGTH)
+                }
             }
         }
         END {
