@@ -63,7 +63,7 @@ test "init creates docs idempotently" {
     }
 }
 
-test "init fallback git" {
+test "init ignores git ancestor, creates cwd docs" {
     provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         let t = std.test.TempDir.with_prefix("doc-cli")?
         defer std.test.TempDir.close_quiet(move t)
@@ -72,12 +72,12 @@ test "init fallback git" {
         let cwd = std.path.join(repo, "sub")
         make_dir(cwd)?
         assert run_with_cwd(["init"], cwd) == 0
-        assert std.sys.Fs.exists(std.path.join(repo, "docs"))?
-        assert !std.sys.Fs.exists(std.path.join(cwd, "docs"))?
+        assert std.sys.Fs.exists(std.path.join(cwd, "docs"))?
+        assert !std.sys.Fs.exists(std.path.join(repo, "docs"))?
     }
 }
 
-test "init reuses existing ancestor docs" {
+test "init ignores existing ancestor docs" {
     provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         let t = std.test.TempDir.with_prefix("doc-cli")?
         defer std.test.TempDir.close_quiet(move t)
@@ -86,7 +86,20 @@ test "init reuses existing ancestor docs" {
         let cwd = std.path.join(repo, "sub")
         make_dir(cwd)?
         assert run_with_cwd(["init"], cwd) == 0
-        assert !std.sys.Fs.exists(std.path.join(cwd, "docs"))?
+        assert std.sys.Fs.exists(std.path.join(cwd, "docs"))?
+    }
+}
+
+test "init reuses descendant docs" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("doc-cli")?
+        defer std.test.TempDir.close_quiet(move t)
+        let base = std.test.TempDir.path(t)
+        let descendant = std.path.join(std.path.join(base, "sub"), "docs")
+        make_dir(descendant)?
+        assert run_with_cwd(["init"], base) == 0
+        assert !std.sys.Fs.exists(std.path.join(base, "docs"))?
+        assert std.sys.Fs.exists(descendant)?
     }
 }
 

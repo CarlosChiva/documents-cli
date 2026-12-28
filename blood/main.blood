@@ -37,10 +37,11 @@ Exit codes: 0 ok, 2 usage/no match/no docs, 3 ambiguous, 4 conflict/write error
 pub const INIT_USAGE: str = """
 Usage: doc init [--root <dir>]
 
-Create <base>/docs/ if it does not exist. Idempotent and creates
-no files. Without --root, an existing docs/ above the current
-directory is reused; otherwise the base is the nearest ancestor
-with .git, else the current directory.
+Create <cwd>/docs/ if no docs/ is found at or below the current
+directory. Idempotent and creates no files. Without --root, the
+nearest docs/ at or below the current directory is reused
+(including when the current directory itself is docs/); ancestors
+are never searched.
 """
 
 /// Write to stdout, reporting failure as `false` instead of

@@ -71,7 +71,7 @@ test "explicit root read and create" {
     }
 }
 
-test "docs in ancestor, nearest wins" {
+test "docs in ancestor only is ignored" {
     provide { std.sys.Host } {
         let t = std.test.TempDir.with_prefix("doc-root")?
         defer std.test.TempDir.close_quiet(move t)
@@ -80,33 +80,88 @@ test "docs in ancestor, nearest wins" {
         make_dir(docs)?
         let cwd = std.path.join(repo, "a/b")
         make_dir(cwd)?
-        assert read_ok(cwd, "") == .Some(docs.clone())
+        match read_err(cwd, "") {
+            .Some(err) => assert is_no_docs(err),
+            .None => assert false,
+        }
+        assert resolve_create(cwd, "") == std.path.join(cwd, "docs")
 
-        let near = std.path.join(repo, "a/docs")
-        make_dir(near)?
-        assert read_ok(cwd, "") == .Some(near.clone())
+        // A sibling subtree's `docs/` is not below `cwd` either.
+        make_dir(std.path.join(repo, "a/docs"))?
+        match read_err(cwd, "") {
+            .Some(err) => assert is_no_docs(err),
+            .None => assert false,
+        }
+        assert resolve_create(cwd, "") == std.path.join(cwd, "docs")
     }
 }
 
-test "cwd inside docs" {
+test "descendant docs found" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("doc-root")?
+        defer std.test.TempDir.close_quiet(move t)
+        let base = std.test.TempDir.path(t)
+        let docs = std.path.join(std.path.join(base, "sub"), "docs")
+        make_dir(docs)?
+        assert read_ok(base, "") == .Some(docs.clone())
+        assert resolve_create(base, "") == docs
+
+        let nested = std.path.join(std.path.join(base, "sub"), "deep/docs")
+        make_dir(nested)?
+        // `sub/docs` (depth 2) is nearer than `sub/deep/docs` (depth 3).
+        assert read_ok(base, "") == .Some(docs.clone())
+        let sub = std.path.join(base, "sub")
+        assert read_ok(sub, "") == .Some(docs.clone())
+    }
+}
+
+test "descendant docs nearest depth then lexicographic" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("doc-root")?
+        defer std.test.TempDir.close_quiet(move t)
+        let base = std.test.TempDir.path(t)
+        // Deeper but lexicographically smaller than `z/docs`.
+        make_dir(std.path.join(std.path.join(base, "a"), "deep/docs"))?
+        make_dir(std.path.join(base, "z/docs"))?
+        // Nearest depth wins over lexicographic order.
+        assert read_ok(base, "") == .Some(std.path.join(base, "z/docs").clone())
+        // Same depth: lexicographic path order wins.
+        make_dir(std.path.join(base, "a/docs"))?
+        make_dir(std.path.join(base, "b/docs"))?
+        assert read_ok(base, "") == .Some(std.path.join(base, "a/docs").clone())
+    }
+}
+
+test "cwd named docs returns itself" {
     provide { std.sys.Host } {
         let t = std.test.TempDir.with_prefix("doc-root")?
         defer std.test.TempDir.close_quiet(move t)
         let repo = std.test.TempDir.path(t)
         let docs = std.path.join(repo, "docs")
-        let sub = std.path.join(docs, "sub")
-        make_dir(sub)?
+        make_dir(std.path.join(docs, "sub/docs"))?
         assert read_ok(docs, "") == .Some(docs.clone())
-        assert read_ok(sub, "") == .Some(docs.clone())
         assert resolve_create(docs, "") == docs
-        assert resolve_create(sub, "") == docs
 
+        // A subdirectory of `docs/` is not itself named `docs`, and
+        // the ancestor `docs/` is not searched: only its own
+        // descendants count. `sub` has its own descendant `docs/`.
+        let sub = std.path.join(docs, "sub")
+        assert read_ok(sub, "") == .Some(std.path.join(sub, "docs").clone())
+        let plain = std.path.join(docs, "plain")
+        make_dir(plain)?
+        match read_err(plain, "") {
+            .Some(err) => assert is_no_docs(err),
+            .None => assert false,
+        }
+        assert resolve_create(plain, "") == std.path.join(plain, "docs")
+
+        // A nested `docs/docs` does not shadow the cwd itself.
         make_dir(std.path.join(docs, "docs"))?
         assert read_ok(docs, "") == .Some(docs.clone())
     }
 }
 
-test "fallback git" {
+test "fallback ignores git ancestor" {
     provide { std.sys.Host } {
         let t = std.test.TempDir.with_prefix("doc-root")?
         defer std.test.TempDir.close_quiet(move t)
@@ -114,7 +169,7 @@ test "fallback git" {
         make_dir(std.path.join(repo, ".git"))?
         let cwd = std.path.join(repo, "sub/deep")
         make_dir(cwd)?
-        assert resolve_create(cwd, "") == std.path.join(repo, "docs")
+        assert resolve_create(cwd, "") == std.path.join(cwd, "docs")
         assert !std.sys.Fs.exists(std.path.join(repo, "docs"))?
 
         match read_err(cwd, "") {
@@ -126,7 +181,7 @@ test "fallback git" {
     }
 }
 
-test "fallback git file" {
+test "fallback ignores git file ancestor" {
     provide { std.sys.Host } {
         let t = std.test.TempDir.with_prefix("doc-root")?
         defer std.test.TempDir.close_quiet(move t)
@@ -134,7 +189,7 @@ test "fallback git file" {
         write_file(std.path.join(repo, ".git"))?
         let cwd = std.path.join(repo, "sub")
         make_dir(cwd)?
-        assert resolve_create(cwd, "") == std.path.join(repo, "docs")
+        assert resolve_create(cwd, "") == std.path.join(cwd, "docs")
     }
 }
 
@@ -160,12 +215,78 @@ test "docs as file is not docs" {
         defer std.test.TempDir.close_quiet(move t)
         let base = std.test.TempDir.path(t)
         write_file(std.path.join(base, "docs"))?
-        let cwd = std.path.join(base, "sub")
+        match read_err(base, "") {
+            .Some(err) => assert is_no_docs(err),
+            .None => assert false,
+        }
+        assert resolve_create(base, "") == std.path.join(base, "docs")
+
+        // A `docs` file in a descendant is ignored too, while a
+        // real `docs/` directory elsewhere below is still found.
+        let sub = std.path.join(base, "sub")
+        make_dir(sub)?
+        write_file(std.path.join(sub, "docs"))?
+        match read_err(base, "") {
+            .Some(err) => assert is_no_docs(err),
+            .None => assert false,
+        }
+        let real = std.path.join(std.path.join(base, "other"), "docs")
+        make_dir(real)?
+        assert read_ok(base, "") == .Some(real.clone())
+    }
+}
+
+test "hidden subtrees are not searched" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("doc-root")?
+        defer std.test.TempDir.close_quiet(move t)
+        let base = std.test.TempDir.path(t)
+        make_dir(std.path.join(std.path.join(base, ".hidden"), "docs"))?
+        make_dir(std.path.join(std.path.join(std.path.join(base, "visible"), ".hidden"), "docs"))?
+        match read_err(base, "") {
+            .Some(err) => assert is_no_docs(err),
+            .None => assert false,
+        }
+        assert resolve_create(base, "") == std.path.join(base, "docs")
+        // A visible `docs/` is still found alongside hidden ones.
+        let real = std.path.join(std.path.join(base, "visible"), "docs")
+        make_dir(real)?
+        assert read_ok(base, "") == .Some(real.clone())
+    }
+}
+
+test "symlinked subtrees are not searched" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("doc-root-sym")?
+        defer std.test.TempDir.close_quiet(move t)
+        let base = std.test.TempDir.path(t)
+        let cwd = std.path.join(base, "work")
         make_dir(cwd)?
+        let real = std.path.join(base, "real")
+        make_dir(std.path.join(real, "docs"))?
+        // A symlink to a directory containing `docs/` below `cwd`.
+        let link = std.path.join(cwd, "link")
+        let cmd = std.sys.command("ln")
+        cmd.args.push("-s")
+        cmd.args.push(real.clone())
+        cmd.args.push(link.clone())
+        assert std.sys.Process.run_status(cmd)?.status is .Code { code: 0 }
         match read_err(cwd, "") {
             .Some(err) => assert is_no_docs(err),
             .None => assert false,
         }
+        assert resolve_create(cwd, "") == std.path.join(cwd, "docs")
+        // A symlink named `docs` is not a `docs/` directory either.
+        let cmd2 = std.sys.command("ln")
+        cmd2.args.push("-s")
+        cmd2.args.push(real.clone())
+        cmd2.args.push(std.path.join(cwd, "docs"))
+        assert std.sys.Process.run_status(cmd2)?.status is .Code { code: 0 }
+        match read_err(cwd, "") {
+            .Some(err) => assert is_no_docs(err),
+            .None => assert false,
+        }
+        assert resolve_create(cwd, "") == std.path.join(cwd, "docs")
     }
 }
 
@@ -200,6 +321,7 @@ test "read without docs exit 2 no create" {
         assert pair.0 == ""
         assert std.sys.Stdio.Capture.stderr_text()?.contains("doc init")
         assert !std.sys.Fs.exists(std.path.join(base, "docs"))?
+        assert !std.sys.Fs.exists(std.path.join(cwd, "docs"))?
 
         let missing = std.path.join(base, "missing")
         let pair2 = resolve_read_root(cwd, missing, true)
@@ -208,17 +330,22 @@ test "read without docs exit 2 no create" {
     }
 }
 
-test "read resolution reuses docs" {
+test "read resolution reuses descendant docs" {
     provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         let t = std.test.TempDir.with_prefix("doc-cli")?
         defer std.test.TempDir.close_quiet(move t)
         let repo = std.test.TempDir.path(t)
-        let docs = std.path.join(repo, "docs")
+        let docs = std.path.join(std.path.join(repo, "sub"), "docs")
         make_dir(docs)?
         let cwd = std.path.join(repo, "sub")
-        make_dir(cwd)?
         let pair = resolve_read_root(cwd, "", false)
         assert pair.1 == 0
         assert pair.0 == docs
+        // The same `docs/` in an ancestor is not reused from below.
+        let below = std.path.join(repo, "other")
+        make_dir(below)?
+        let pair2 = resolve_read_root(below, "", false)
+        assert pair2.1 == 2
+        assert pair2.0 == ""
     }
 }

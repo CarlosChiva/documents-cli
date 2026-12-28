@@ -414,16 +414,18 @@ take no `--root`):
 1. `--root <dir>` — wins. Accepted before or after the
    subcommand (`doc --root docs outline x` and
    `doc outline x --root docs`); after wins when both are given.
-2. The nearest `docs/` directory at or above the current
-   directory (including when the current directory itself is
-   `docs/`).
+2. The nearest `docs/` directory at or below the current
+   directory, searched downward in subfolders, nearest first
+   (including when the current directory itself is `docs/`).
+   Ancestors are never searched.
 3. For creation only (`init`, `new`, `section`, `meta` writes,
-   `link add`): the nearest ancestor containing `.git`, else the
-   current directory — then `<base>/docs/` is created.
+   `link add`): if no `docs/` is found at or below the current
+   directory, create `<cwd>/docs/`. There is no `.git` fallback.
 
-Reads never create anything. Without a `docs/` directory a read
-fails with exit `2` and suggests `doc init`. Use
-`doc init` to create the root (idempotent, creates no files).
+Reads never create anything. Without a `docs/` directory at or
+below the current directory a read fails with exit `2` and
+suggests `doc init`. Use `doc init` to create the root
+(idempotent, creates no files).
 
 File arguments are paths relative to the root, with `/`
 separators; the `.md` extension is optional.
